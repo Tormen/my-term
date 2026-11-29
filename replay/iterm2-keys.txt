@@ -1,0 +1,18 @@
+# my_term replay fixture: iterm2 (iTerm2 3.7.9), 2026-11-30 00:12
+# expect: "one!two [image 1]"
+# images: 1
+0.000 b'o'
+0.077 b'n'
+0.173 b'e'
+1.189 b'\r'
+1.622 b't'
+1.747 b'w'
+1.986 b'o'
+9.557 b'\x1bOA'
+10.545 b'!'
+12.704 b'\x1bOB'
+20.117 b'\x1bOH'
+22.758 b'\x7f'
+25.579 b'\x1bOF'
+28.505 b'\x1b[200~{PNG}\x1b[201~'
+38.006 b'\x13'
