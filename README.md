@@ -1,11 +1,36 @@
 # my-term
 
 One Python module, `my_term.py`, for **terminal detection**, **images pasted or shown**, **interactive key
-prompts**, **the window's width** and **a busy line** -- for iTerm2 on macOS and Secure ShellFish on iOS and
+prompts**, **the window's width**, **a busy line**, **rich text** and **a free-text editor** -- for iTerm2 on macOS and Secure ShellFish on iOS and
 iPadOS, directly or inside tmux, over ssh or not. A tool asks it by capability and never looks at a terminal
 itself, so a new terminal changes this file alone.
 
 Standard library only, Python 3.9 or newer, macOS or Linux (it uses `termios`).
+
+## What a tool can call
+
+`python3 my_term.py` with no argument prints this list (its tests check the two agree); each unit is described
+under "Use", each demo under "From a shell":
+
+```
+my_term: what a tool can call (demo: python3 my_term.py <demo>)
+  detect()               the terminal (iTerm2, ShellFish, other), directly or in tmux      kind
+  Terminal.draws()       whether an image is drawn here                                    kind
+  cell_size()            a cell's height and width in pixels
+  Prompt(keys, labels)   one key, no Enter: house labels, groups, marks, a submenu with ⎋
+  widen(term, cols)      the window made at least COLS wide                                widen 120
+  Busy(text)             a scanner beside slow work, then its result and time              busy 3
+  Frame()                a full-screen view: alternate screen, clear(), left on exit
+  render(text, width)    Markdown as lines: bold, italic, lists, boxes, tables, fences     sample
+  wrap(text, width)      literal text as lines: wrapped at words, never Markdown
+  paint(text, how)       red, yellow, green, dim, bold or italic                           sample
+  plain(text)            the text without escape codes
+  cells(text)            the cells it takes: wide characters, emoji, codes
+  image_from(text, dir)  a pasted image (a path, base64) as a file, else None
+  show(term, png, ...)   a PNG drawn at a place on the screen                              show <PNG>
+  clear_images(term)     every picture show() drew taken off the screen
+  edit(what, keep_dir)   free text: arrows across lines, vi keys, images pasted            edit
+```
 
 ## Use
 
@@ -25,23 +50,34 @@ with my_term.Busy("sending your 1 answer to ada") as b:    # a scanner beside it
     rc = push(answers)
     b.done(f"#45 sent [rc {rc}]")                           # then: #45 sent [rc 0], 61s
 
-prompt = my_term.Prompt(("y", "n", "C", "r"), {"r": "run"})
-key = prompt.read()              # [y]es [n]o [C]ancel [r]un: ; no Enter
+prompt = my_term.Prompt(("y", "n", "r", "q", "Q"), {"r": "run"}, discards=lambda: len(pending))
+key = prompt.read()              # [y]es [n]o [r]un [q]uit [Q] cancel: ; no Enter; Q asks while pending holds any
 
 if not my_term.widen(term, 100):
     sys.exit("needs a window 100 columns wide")   # the caller's own words
 
+out = my_term.render(question, min(columns, 100), sys.stdout.isatty())
+print("\n".join(out.lines))      # bold, italic, tables, fenced blocks; the same layout in a pipe
+print(my_term.paint("q3", "red") + " " + my_term.paint("q4", "yellow"))
+
 print("\n" * 9)                # the text first, 10 rows kept free for the image
 if not my_term.show(term, png, cols=40, rows=10, up=10, col=1):
     print(png_path)              # cannot be drawn here: name the file
+
+got = my_term.edit("your answer to #7", keep_dir, info=item_text, editor=conf_editor)   # "" or "vim"
+if got is not None:              # None: thrown away (ZQ or :q!, or the editor ended non-zero)
+    send(got.text, got.images)   # "see [image 1]", ("/tmp/.../pasted-1.png",)
 ```
 
 - **`detect()` -> `Terminal`** (`kind`: `iterm2`, `shellfish` or `other`; `answer`: what named it; `tmux`,
-  `passthrough`, `at_terminal`; `draws()`; `said()` one line for a `-V`). Directly, the terminal is asked
-  XTVERSION (`ESC [ > q`): the answer comes over ssh, where `TERM_PROGRAM` and `LC_TERMINAL` do not. DA1 is sent
-  after it, so a terminal that does not know XTVERSION ends the wait at once. Inside tmux, tmux answers XTVERSION
-  for itself, so tmux is asked instead: the terminal its client names (`client_termtype`) and whether
+  `passthrough`, `at_terminal`, `emoji_cells`; `draws()`; `said()` one line for a `-V`). Directly, the terminal
+  is asked XTVERSION (`ESC [ > q`): the answer comes over ssh, where `TERM_PROGRAM` and `LC_TERMINAL` do not. DA1
+  is sent after it, so a terminal that does not know XTVERSION ends the wait at once. Inside tmux, tmux answers
+  XTVERSION for itself, so tmux is asked instead: the terminal its client names (`client_termtype`) and whether
   `allow-passthrough` is on. Not a terminal, or no answer within 200 ms: `other`, and no image is drawn.
+  Directly, the same question measures `⚠️`: written between two cursor reports (DSR), then wiped (the cursor put
+  back, the line cleared from there on); the columns it moved (`emoji_cells`, in `said()` when not 2) are what
+  `cells()` counts for it from then on -- 2 when not measured (inside tmux, no answer, the line wrapped).
 - **`cell_size()` -> `tuple[int, int] | None`**: the cell's height and width in pixels, or `None` when unknown.
   Directly it asks the terminal with CSI 16 t; inside tmux it reads the window's cell dimensions. Call it again
   after a resize. It waits at most 200 ms for a direct answer and does not require tmux passthrough.
@@ -52,14 +88,20 @@ if not my_term.show(term, png, cols=40, rows=10, up=10, col=1):
   stderr. A key is one character; the keys that type none are `KEY_ESC` ⎋, `KEY_RETURN` ↩,
   `KEY_PGUP` ⇞, `KEY_PGDN` ⇟, `KEY_HOME` ↖, `KEY_END` ↘ and the arrows ↑ ↓ → ← -- the Mac's signs for them,
   drawn so (`[⎋] back`). The shared labels are `y` yes, `n` no, `o` ok, `w` write, `?` unclear, `s` skip,
-  `@` later or agent, `u` undo, `e` edit, `v` view, `c` cycle, `C` cancel, `Q` quit, `A` apply and ⎋ back.
+  `@` later or agent, `u` undo, `e` edit, `v` view, `c` cycle, `q` quit, `Q` cancel, `A` apply and ⎋ back.
+  `q` quits applying what is pending, `Q` cancels: quits with nothing of it applied; `C` is no key.
+  `Prompt(..., discards=callback)`: the number of changes `Q` would throw away; when it is more than none, `Q`
+  asks `Are you sure that you want to discard <N> changes and quit? [y]es [n]o:` first, and `n` goes on reading.
   Supply a label for each other key; a label overriding a shared key or naming an unoffered key raises
   `ValueError`. Keys given the same label are drawn as one group: `[B D E] folder`, `[1-3] as similar`,
   `[a-z 1-9] Quick Look` (three or more consecutive keys as a range).
   Unoffered input rings the bell and is refused. `read` returns `None` after `wait` seconds (zero waits without
   a timeout); `draw=False` continues a timed wait without repeating the line. `draw()` draws it separately,
   before other output such as an image; follow it with `read(draw=False)`. Reuse the prompt across waits:
-  split UTF-8 and arrow sequences stay pending. Esc alone is ⎋ when nothing follows it within 50 ms. Ctrl-C
+  split UTF-8 and arrow sequences stay pending. Esc alone is ⎋ when nothing follows it within 50 ms. A control
+  string -- APC, DCS, OSC, PM, SOS, up to `ESC \` (an OSC also up to BEL) -- is a terminal's answer, never a key
+  and no bell, whenever it comes (iTerm2 answers a picture `ESC _Gi=0;OK ESC \`); one that stops coming for 200
+  ms is dropped as far as it came. The editor of `edit()` drops it the same way, outside a paste. Ctrl-C
   raises `KeyboardInterrupt`; Ctrl-D and the end of the input raise `EOFError`; the terminal mode is restored.
   Input that is no terminal (a pipe, a file, a `StringIO`: a tool's tests) gives one key per line, the line's
   first character -- an empty line ↩ -- read with `readline()`, waiting for a line whatever `wait` says;
@@ -69,11 +111,14 @@ if not my_term.show(term, png, cols=40, rows=10, up=10, col=1):
   When `v` is offered with its shared label, space returns `v`; otherwise space can be offered as its own key.
   `read(resized=callback)` returns `KEY_RESIZED` when the callback consumes a resize notification, within 100
   ms. `read(refused=callback)` passes an unoffered key to the callback instead of ringing the bell; the
-  callback can report it and redraw. The caller handles what each accepted key does.
+  callback can report it and redraw. `read(wake=fd)` returns `KEY_WAKE` the moment the file descriptor `fd` (the
+  caller's background work writes to it) is readable and no key is, its bytes left for the caller to read; a key
+  typed wins, and a key begun is finished first. The caller handles what each accepted key does.
 - `Prompt(..., submenu=True)`: a prompt entered from another (my-docs sort's `e`) offers its keys and ⎋ (back to
   the one above) and nothing else, so its labels may name house keys: `[c]ountry [y] type [n]ame [⎋] back`.
 - `Prompt(..., mark={"y": "✅ (recommended)"})` adds a mark after the shared label; `quiet="g"` accepts an
-  offered key without drawing it. `style="2"` dims the line. A line wider than the terminal -- or
+  offered key without drawing it; `chosen="y"` draws the letter of the key chosen before green, `[y]es`, a
+  style around the line kept. `style="2"` dims the line. A line wider than the terminal -- or
   `width=<columns>` -- is broken between keys, before `wrap_before="@"` first; `indent=<columns>` starts every
   row after the first that far in (a column beside a page).
 - **`widen(term, cols)` -> `bool`**: the window made at least `cols` columns wide when it is narrower, and left so;
@@ -91,12 +136,20 @@ if not my_term.show(term, png, cols=40, rows=10, up=10, col=1):
   runs, the result line at the end. It writes `stdout`, `sys.stdout` unless given; plain `\r` and `ESC [ K`, the
   same in iTerm2, ShellFish and tmux; the scanner in the terminal's own color, as red, yellow and green mean
   something else. It reads no input: keys typed meanwhile stay for the next `Prompt`.
+- **`Frame(stdout=None)`**: a context manager around a full-screen view, drawn in the terminal's alternate screen
+  (`ESC [ ? 1049 h`, as less and vim use it). `f.clear()` before each view: the screen cleared, the cursor top
+  left. `f.leave()` before output that must stay on the screen after, a result or an error: the screen is as it
+  was before, erased below the cursor (`ESC [ J`: a terminal that keeps the frame's rows shows no tails of
+  them), and what follows is written below it. When the block ends -- raised, Ctrl-C among it -- the frame is
+  left, once. Not a terminal: no escape codes, the output as it comes.
 - **`image_from(text, keep_dir)` -> `Pasted | None`**: a path naming a readable image file here is that file
   (ShellFish uploads a pasted image and types its path; a file dragged in); an absolute image path that is not here
   is `elsewhere` (iTerm2's "Save to Temp File and Paste Path" over ssh types a path on the Mac), with the hint to
   paste it as base64; base64 that decodes to a PNG, JPEG, GIF or WebP (iTerm2's "Paste Base64-Encoded Contents",
   line breaks and all) is written into `keep_dir` as `pasted-<n>.<type>`, written whole before it gets its name and
-  never over another. Words that happen to be valid base64 (`done`) decode to no image: text.
+  never over another; base64 that does not decode whole but starts as such an image is `cut` (the paste broke off),
+  nothing kept, with the hint to paste it again. Words that happen to be valid base64 (`done`) decode to no image:
+  text.
 - **`show(term, png, cols, rows, up, col)` -> `bool`**: the PNG drawn by kitty's graphics protocol, `cols` cells
   by `rows`, over what is already on the screen: its top-left cell `up` rows above the cursor's row, in column
   `col`; the cursor stays where it is. So a tool prints its text first, with the rows kept free where the image
@@ -105,6 +158,71 @@ if not my_term.show(term, png, cols=40, rows=10, up=10, col=1):
   asked for its cursor (DSR) and tmux for the pane's place in the window. tmux does not know the image: it is gone
   when tmux redraws those cells. `False`: it cannot be drawn here (`term.draws()`, or the pane's place not found)
   and nothing was written -- name the file.
+  Every chunk asks the terminal for no answer (`q=2`); iTerm2 answered a picture whose later chunks lacked it.
+- **`clear_images(term, fd_out=1)` -> `bool`**: every picture on the screen deleted, its data freed (kitty's
+  `a=d,d=A`, inside tmux through passthrough): `True`; a terminal that draws none: `False`, nothing written. A
+  tool that drew calls it before it leaves -- in a `finally`, Ctrl-C among the ways out -- so no picture is left
+  over the shell's lines.
+- **`render(text, width, style=True)` -> `Rendered`**: TEXT in the house's Markdown as lines of at most `width`
+  cells -- pass `min(<the terminal's columns>, 100)`. `style=False` (`stdout.isatty()` is the caller's test) gives
+  the same lines without escape codes, emphasis as written. Each source line stays a line: wrapped at words, a word
+  wider than the room alone, never split; an indented line keeps its indent on every row.
+  - `**bold**`, `*italic*`; `` `code` `` stays as written, backticks too.
+  - `# heading` bold and underlined, `## heading` bold; the `#`s are kept in a pipe.
+  - `- item` and `1. item` wrap under their own text; `> text` is drawn in the one-sided box, `| ` on every row.
+  - A Markdown table (`| a | b |`, then its `|---|` row) is drawn with box characters, its header row bold;
+    columns are sized by `cells()`, and when it is wider than `width` the widest column is narrowed and its cells
+    wrapped -- a word longer than its cell is the one place a word is split.
+  - A fenced block (```` ``` ```` to ```` ``` ````) -- code, ASCII art -- is kept as written behind a dim `▏`,
+    never wrapped: a row wider than the room is cut with `…`.
+
+  Styling still open at the end of a row is closed there and opened again on the next, so what a caller puts
+  before a row is never styled. `Rendered.lines` are the lines; `Rendered.blocks` lists each fenced block as
+  `Block(row, col, cols, rows, text)`, where it sits and its text as written, for a tool that draws it as a
+  picture over its text with `show()`.
+- **`wrap(text, width)` -> `list[str]`**: TEXT as it is written -- a TODO line, a log excerpt, quoted output --
+  never read as Markdown (`- x` stays as written, a `|` row is no table), in lines of at most `width` cells. A
+  line that fits stays exactly as written, its spaces among it; a longer one is wrapped at words, its indent kept
+  on every row, and a word wider than the room is split, so no row is wider. Painted text is carried across a
+  row's end as in `render()`.
+- **`edit(what, keep_dir, text="", images=(), info="", editor="")` -> `Edited | None`**: free text written at the
+  terminal, images pasted into it. `Edited.text` holds each image as `[image N]`, `Edited.images` the files, the
+  Nth for `[image N]`; `None`: thrown away. `text` and `images` are there to edit at the start.
+  - My own editor (`editor=""`): `what` and the keys in a band above the text, the text below, redrawn in place
+    after each key -- a line wider than the window wraps, a text taller than it scrolls. Arrows, Home, End, PgUp,
+    PgDn, Backspace and Delete, across lines too; Enter breaks a line, Tab types four spaces. **Ctrl+S saves**,
+    **Ctrl+C** raises `KeyboardInterrupt` as `Prompt` does. **Esc** gives a few vi keys: `h j k l 0 $ x dd`, `i a
+    A I o O` back to writing, `ZZ`, `:wq` or `:x` saves, `ZQ` or `:q!` throws the text away (a `:` command is
+    typed in the band; Esc leaves it).
+  - **Cmd+V of an image**: a paste is taken whole when it ends, nothing drawn while it comes in (base64 runs to
+    100s of KB). Wholly an image -- its path first (iTerm2's "Save to Temp File and Paste Path", ShellFish's
+    uploaded file), else its base64 (`image_from`, written into `keep_dir`) -- it is `[image N]` at the cursor,
+    said in the band (`[image 1]: pasted-1.png, 812x430 PNG, 140 KB, pasted as base64`); a path on another
+    machine, or base64 cut off, is said there with what to do instead, and nothing is added; any other paste is
+    text, its line breaks kept. A line that is wholly an image's path when Enter ends it (a file dragged in) becomes
+    `[image N]` too; Backspace right after a `[image N]` takes it out whole. While it runs the terminal is told
+    (OSC 7) the shell is in `keep_dir`, made if missing, so a terminal that uploads a pasted image (ShellFish)
+    puts it there; at the end, the working folder again.
+  - `editor="vim"` (any command): a temp file opened in it -- `what`, `info` (the whole item) and the images as
+    `# ` lines on top, then the line `# ---- write below this line: the lines above it are left out ----`, then
+    `text`, ready to type on the first line below that line (vim and nvim there in insert mode, nano and emacs
+    there: `EDITOR_START`, by the command's name). After it, the lines below that line are the text (that line deleted: the whole file), a line wholly
+    an image's path is `[image N]`; the editor ending non-zero (vim's `:cq`) throws it away. A command that is
+    not there: `Err` 006.
+  - Input that is no terminal (a pipe, a `StringIO`): all of it is the text, a line wholly an image's path
+    `[image N]`; nothing is drawn.
+  - In the result images are numbered as their marks first appear, an image whose mark was deleted is left out,
+    and empty lines at the text's start and end are dropped. The terminal's mode and paste mode are put back
+    however it ends.
+- **`paint(text, how)`**: TEXT in one of the house's colours -- `red` (attention now), `yellow` (attention that
+  can wait), `green` (ok, done) -- or `dim` (secondary: a source, a date, a raw value), `bold` or `italic`.
+  Markdown has no colour: a tool paints, and `render()` measures painted text without its codes.
+  **`plain(text)`**: TEXT without escape codes. **`cells(text)`**: the cells it takes -- a wide character two,
+  an escape code none, a character followed by U+FE0F (`⚠️`) as many as `detect()` measured -- two until it has
+  (iTerm2 draws two, ShellFish 2026.36 fewer): a tool that draws `⚠️` in a table calls `detect()` first.
+
+Font sizes are not offered: a terminal has one per window, and its only other size, a whole line drawn
+double-height (DEC `ESC #3`/`#4`), is seen in ShellFish 2026.36, not yet in iTerm2 -- `sample` shows one.
 
 **What is drawn where** -- `Terminal.draws()`:
 
@@ -120,22 +238,51 @@ One protocol, kitty's: both terminals draw it, and only it passes tmux. iTerm2's
 
 ```
 usage: my_term.py [-h] [--version] [--run-tests [<filter>]] [kind | show <PNG> | widen <COLUMNS> |
-                  busy <SECONDS>]
+                  busy <SECONDS> | sample | edit [<EDITOR>] | record <FIXTURE>]
 ```
 
+- `python3 my_term.py` -- what a tool can call, the list above.
 - `python3 my_term.py kind` -- the terminal, what named it, whether images are drawn.
 - `python3 my_term.py show <PNG>` -- draws it 20 cells wide, or says why not.
 - `python3 my_term.py widen <COLUMNS>` -- asks the terminal for a window that wide: `widen 120: 120 columns
   (was 90) -- fits`, rc 0; rc 1 when it stays narrower.
 - `python3 my_term.py busy <SECONDS>` -- the busy line with its scanner for that long, then `busy 3 -- done, 3s`.
+- `python3 my_term.py sample` -- one of everything `render()` draws, each colour by name and a double-height
+  line, to check a terminal by eye: does the table's border line up beside `⚠️` (measured by `detect()` first),
+  does italic show, is the double-height line two rows tall?
+- `python3 my_term.py edit [<EDITOR>]` -- write a text, paste images into it, then it and its images' files are
+  printed; in EDITOR (`vim`) when given. Nothing is kept but the pasted images' files.
+- `python3 my_term.py record <FIXTURE>` -- the same edit, its input recorded into FIXTURE for the tests to replay:
+  each part as it came, with its time; a paste that is an image's path becomes `{PNG}` (the replay's own file),
+  its base64 the base64 of a fake PNG of the same size -- no screenshot of yours is in it. What edit gave back is
+  printed and kept in the fixture as what the replay must give. `MY_TERM_RECORD=<file>` records the input of any
+  tool's `Prompt` and `edit()` the same way, unprocessed.
 - `python3 my_term.py --run-tests [<filter>]` -- its tests, TAP (`1..N`, then `ok K - title` per test), those whose
-  title holds the filter. A terminal is faked on a pty, tmux by a stand-in: no real terminal is needed.
+  title holds the filter. A terminal is faked on a pty, tmux by a stand-in: no real terminal is needed. A copy
+  shipped without `README.md` or `replay/` beside it still passes: those tests' lines end `# not seen: <file>`. Each
+  session in `replay/*.txt` (`record`) is played into `edit()` at its own pace (pauses cut to 0.2 s): it must
+  give what it gave when recorded, each line once on the screen, no base64 drawn. `synthetic-iterm2.txt` is
+  shaped as the iTerm2 probes under "Learned" until a real recording stands beside it.
 - `python3 my_term.py --version` -- the version, git's describe when run in its own checkout, and the build (the
   file's own sha-256, 12 digits): two copies that differ never print the same line.
 
 Errors are one line on stderr, `ERROR <code> [<rc>]: ...`; Ctrl-C ends with one line and 130.
 
 ## Learned
+
+### 2026-11-30 19:03  #FROM:a probe run by the author: Secure ShellFish over ssh to a Mac, no tmux, no ShellFish shell integration there
+
+- Cmd+V of an image in `my_term.py edit` gave ShellFish's dialog "Unable to upload to replace /
+  pasted-from-shellfish-<time>.png Permission denied": with nothing telling it the shell's folder, it uploads to
+  `/`. That it follows OSC 7 instead is not yet observed.
+
+### 2026-11-24 21:20  #FROM:Secure ShellFish 2026.36 (XTVERSION), observed by the user over ssh to a Mac, no tmux
+
+- `ESC[2J` removes a kitty-protocol image.
+- ECH (`ESC[<n>X`) over 20 cells of one of its rows does NOT erase that row of the image.
+- A window resize request is ignored: `widen 200` stayed at 125 columns (rc 1).
+- `⚠️` (U+26A0 U+FE0F) is not drawn two cells wide: the table row holding it is out of line.
+- Italic is drawn slanted; a DEC double-height line (`ESC #3`/`#4`) is two rows tall.
 
 ### 2026-11-24 00:51  #FROM:my-ai/my_ai.py@73a0bf549
 
