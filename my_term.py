@@ -2830,7 +2830,7 @@ def t_busy_terminal(t: T) -> None:
     fcntl.ioctl(fake.slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 30, 0, 0))
     _, out = fake.streams()
     try:
-        with Busy("sending your 1 answer to ada", out) as b:
+        with Busy("sending your 1 answer to the server", out) as b:
             time.sleep(0.3)
             b.say("a note")
             b.start -= 5

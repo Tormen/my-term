@@ -46,7 +46,7 @@ got = my_term.image_from(typed, keep_dir)   # a typed or pasted answer: an image
 if got and got.how == "elsewhere":
     print(got.path, "--", got.said)          # a path on another machine: what to do instead
 
-with my_term.Busy("sending your 1 answer to ada") as b:    # a scanner beside it while it runs
+with my_term.Busy("sending your 1 answer to the server") as b:  # a scanner beside it while it runs
     rc = push(answers)
     b.done(f"#45 sent [rc {rc}]")                           # then: #45 sent [rc 0], 61s
 
