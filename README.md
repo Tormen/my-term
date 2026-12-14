@@ -39,7 +39,7 @@ Put `my_term.py` beside your tool (a copy or a link) and import it:
 ```python
 import my_term
 
-term = my_term.detect()          # once per run: up to 200 ms
+term = my_term.detect()          # once per run: a round trip, 2 s where nothing answers
 print(term.said())               # terminal: iterm2 (XTVERSION 'iTerm2 3.7.7') -- images drawn
 
 got = my_term.image_from(typed, keep_dir)   # a typed or pasted answer: an image, or None (text)
@@ -78,13 +78,15 @@ if got is not None:              # None: thrown away (ZQ or :q!, or the editor e
   is asked XTVERSION (`ESC [ > q`): the answer comes over ssh, where `TERM_PROGRAM` and `LC_TERMINAL` do not. DA1
   is sent after it, so a terminal that does not know XTVERSION ends the wait at once. Inside tmux, tmux answers
   XTVERSION for itself, so tmux is asked instead: the terminal its client names (`client_termtype`) and whether
-  `allow-passthrough` is on. Not a terminal, or no answer within 200 ms: `other`, and no image is drawn.
+  `allow-passthrough` is on. Not a terminal, or no answer within 2 s: `other`, and no image is drawn. The wait is
+  that long because answers over ssh were seen to take more than 0.2 s, and one that comes after the wait is
+  echoed by the tty.
   Directly, the same question measures `⚠️`: written between two cursor reports (DSR), then wiped (the cursor put
   back, the line cleared from there on); the columns it moved (`emoji_cells`, in `said()` when not 2) are what
   `cells()` counts for it from then on -- 2 when not measured (inside tmux, no answer, the line wrapped).
 - **`cell_size()` -> `tuple[int, int] | None`**: the cell's height and width in pixels, or `None` when unknown.
   Directly it asks the terminal with CSI 16 t; inside tmux it reads the window's cell dimensions. Call it again
-  after a resize. It waits at most 200 ms for a direct answer and does not require tmux passthrough.
+  after a resize. It waits at most 2 s for a direct answer (DA1's answer ends it sooner) and does not require tmux passthrough.
 - **`Prompt(keys, labels=None, stdin=None, stdout=None)`** draws a key line and reads one of the offered keys with
   `read(wait=0, draw=True)`. It reads `stdin` and writes `stdout`, text streams -- `sys.stdin` and `sys.stdout`
   as they are at each call, unless given -- so the line lands in order with the tool's own `print()`s, and a

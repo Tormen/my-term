@@ -45,7 +45,10 @@ NAME: Final = "my_term"
 Kind = Literal["iterm2", "shellfish", "other"]
 Run = Callable[[Sequence[str]], str]    # a command's words -> its stdout; OSError or CalledProcessError when it fails
 
-ANSWER_WAIT: Final = 0.2                # seconds a terminal has to answer a question
+ANSWER_WAIT: Final = 0.2                # seconds a control string's next byte may take: Alt and _ typed end sooner
+# seconds a terminal has to answer ask(): DA1's answer ends the wait, so only a terminal that answers nothing waits
+# it out. Over ssh iTerm2's answers were seen to take more than 0.2 s: one that comes after the wait is echoed.
+REPLY_WAIT: Final = 2.0
 XTVERSION: Final = b"\x1b[>q"           # "which terminal are you?" -- answered ESC P >| <name version> ESC \
 DA1: Final = b"\x1b[c"                  # answered by every terminal: sent after a question, its answer ends the wait
 DSR: Final = b"\x1b[6n"                 # "where is the cursor?" -- answered ESC [ <row> ; <column> R
@@ -117,7 +120,7 @@ class Terminal:
             named = f"{'tmux client_termtype' if self.tmux else 'XTVERSION'} {self.answer!r}"
             named += "" if self.emoji_cells == 2 else f", ⚠️ {self.emoji_cells} cell{'s' * (self.emoji_cells != 1)}"
         else:
-            named = f"no answer in {round(ANSWER_WAIT * 1000)} ms" if not self.tmux else "tmux names no terminal"
+            named = f"no answer in {REPLY_WAIT:g} s" if not self.tmux else "tmux names no terminal"
         where = f", inside tmux (passthrough {'on' if self.passthrough else 'off'})" if self.tmux else ""
         if self.draws():
             how = "images drawn"
@@ -159,7 +162,7 @@ def run_cmd(words: Sequence[str]) -> str:
 
 
 def ask(question: bytes, until: re.Pattern[bytes], fd_in: int = 0, fd_out: int = 1,
-        wait: float = ANSWER_WAIT) -> bytes:
+        wait: float = REPLY_WAIT) -> bytes:
     """QUESTION written to the terminal (FD_OUT), its answer read from it
     (FD_IN) without echo, line editing or waiting for a line, until UNTIL
     matches what came or WAIT seconds pass: the terminal's replies that
@@ -196,7 +199,8 @@ def detect(env: Mapping[str, str] | None = None, fd_in: int = 0, fd_out: int = 1
     the wait at once. Inside tmux ($TMUX in ENV) tmux answers XTVERSION for
     itself, so tmux is asked instead: the terminal its client names
     (client_termtype) and whether passthrough is on. Not a terminal, or no
-    answer: 'other'. Asked once per run: the answer costs up to ANSWER_WAIT.
+    answer: 'other'. Asked once per run: the answer costs a round trip,
+    REPLY_WAIT where nothing answers.
 
     Directly, the same question also measures ⚠️: written between two
     cursor reports (DSR), then wiped (the cursor put back, the line cleared
@@ -2141,11 +2145,13 @@ class T:
 
 class FakeTerminal:
     """A terminal on the other side of a pty: answers each question it
-    sees with the next of its ANSWERS for it, records all that was written."""
+    sees with the next of its ANSWERS for it, LATE seconds after it read
+    them (a slow link), records all that was written -- the tty's echo too."""
 
-    def __init__(self, answers: Mapping[bytes, Sequence[bytes]]) -> None:
+    def __init__(self, answers: Mapping[bytes, Sequence[bytes]], late: float = 0.0) -> None:
         self.master, self.slave = os.openpty()
         self.answers = {q: list(a) for q, a in answers.items()}
+        self.late = late
         self.seen = b""
         self.done = threading.Event()
         self.thread = threading.Thread(target=self.serve, daemon=True)
@@ -2162,6 +2168,8 @@ class FakeTerminal:
                 return
             self.seen += chunk
             pending += chunk
+            if self.late and any(q in pending for q in self.answers):
+                time.sleep(self.late)
             for q, a in self.answers.items():
                 while q in pending:
                     pending = pending.replace(q, b"", 1)
@@ -3021,8 +3029,26 @@ def t_detect_silent(t: T) -> None:
     finally:
         fake.close()
     t.check("a terminal that answers nothing: other", term.kind == "other" and term.at_terminal, repr(term))
-    t.check("after the wait, not much longer", took < ANSWER_WAIT + 1.0, f"{took:.2f}s")
-    t.check("said so", "no answer in 200 ms" in term.said(), term.said())
+    t.check("after the wait, not much longer", took < REPLY_WAIT + 1.0, f"{took:.2f}s")
+    t.check("said so", "no answer in 2 s" in term.said(), term.said())
+
+
+def t_detect_late(t: T) -> None:
+    # the real case (a my-rollout run, 2026-12-14, iTerm2 over ssh): the answers came after the wait, and the
+    # tty echoed them -- '^[P>|iTerm2 3.7.9^[\^[[41;1R^[[41;3R^[[?64;1;2;4;6;17;18;21;22;52c' -- in front of the
+    # next answer typed; an answer read after the wait is one detect() never saw
+    fake = FakeTerminal({XTVERSION: [b"\x1bP>|iTerm2 3.7.9\x1b\\"], DSR: [b"\x1b[41;1R", b"\x1b[41;3R"],
+                         DA1: [b"\x1b[?64;1;2;4;6;17;18;21;22;52c"]}, late=0.5)
+    try:
+        term = detect({}, fake.slave, fake.slave, run=lambda w: "")
+        time.sleep(0.6)
+    finally:
+        seen = fake.close()
+        EMOJI_CELLS[0] = 2
+    t.check("answered 0.5 s late: still iTerm2, ⚠️ measured", (term.kind, term.answer, term.emoji_cells)
+            == ("iterm2", "iTerm2 3.7.9", 2), repr(term))
+    t.check("nothing of the answers echoed", b"iTerm2" not in seen and b"^[" not in seen, repr(seen))
+    t.check("nothing of them left as typed ahead", not TYPED_AHEAD, repr(TYPED_AHEAD))
 
 
 def t_detect_tmux(t: T) -> None:
@@ -3754,6 +3780,7 @@ TESTS: Final[Sequence[tuple[str, Callable[[T], None]]]] = (
     ("kind: XTVERSION's answer names the terminal", t_kind_of),
     ("detect: directly, by XTVERSION", t_detect_direct),
     ("detect: a terminal without XTVERSION ends the wait at DA1", t_detect_no_xtversion),
+    ("detect: answers that come late over ssh are waited for, never echoed", t_detect_late),
     ("detect: cells() counts ⚠️ as the terminal moved for it", t_detect_emoji_cells),
     ("detect: a silent terminal is other, after the wait", t_detect_silent),
     ("detect: inside tmux, tmux is asked", t_detect_tmux),
