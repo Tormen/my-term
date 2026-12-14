@@ -250,8 +250,9 @@ One protocol, kitty's: both terminals draw it, and only it passes tmux. iTerm2's
 ## From a shell
 
 ```
-usage: my_term.py [-h] [--version] [--run-tests [<filter>]] [kind | show <PNG> | widen <COLUMNS> |
-                  busy <SECONDS> | sample | edit [<EDITOR>] | record <FIXTURE>]
+usage: my_term.py [-h] [--version] [--run-tests [<filter> | --list | --titles <FILE>]]
+                  [kind | show <PNG> | widen <COLUMNS> | busy <SECONDS> | sample |
+                  edit [<EDITOR>] | record <FIXTURE>]
 ```
 
 - `python3 my_term.py` -- what a tool can call, the list above.
@@ -276,6 +277,10 @@ usage: my_term.py [-h] [--version] [--run-tests [<filter>]] [kind | show <PNG> |
   session in `replay/*.txt` (`record`) is played into `edit()` at its own pace (pauses cut to 0.2 s): it must
   give what it gave when recorded, each line once on the screen, no base64 drawn. `synthetic-iterm2.txt` is
   shaped as the iTerm2 probes under "Learned" until a real recording stands beside it.
+- `python3 my_term.py --run-tests --list` -- the run list, `<title> TAB <function>` per test, nothing run; `--run-tests
+  --titles <FILE>` runs exactly the tests FILE names, a title per line, and fails on a title no test has. A commit
+  gate picks the tests a change touches this way; `my_term.py.tests.links` beside it adds the links a name alone
+  does not show.
 - `python3 my_term.py --version` -- the version, git's describe when run in its own checkout, and the build (the
   file's own sha-256, 12 digits): two copies that differ never print the same line.
 

@@ -1917,8 +1917,9 @@ DOUBLE_HEIGHT: Final = "\x1b#3double height: two rows tall here?\n\x1b#4double h
 # the command line: try it from a shell
 # -------------------------------------------------------------------------
 
-USAGE: Final = f"usage: {NAME}.py [-h] [--version] [--run-tests [<filter>]] [kind | show <PNG> | widen <COLUMNS> |\n" \
-                    "                  busy <SECONDS> | sample | edit [<EDITOR>] | record <FIXTURE>]"
+USAGE: Final = f"usage: {NAME}.py [-h] [--version] [--run-tests [<filter> | --list | --titles <FILE>]]\n" \
+                    "                  [kind | show <PNG> | widen <COLUMNS> | busy <SECONDS> | sample |\n" \
+                    "                  edit [<EDITOR>] | record <FIXTURE>]"
 CATALOGUE: Final[Sequence[tuple[str, str, str]]] = (     # what a tool can call: its call, what it gives, its demo
     ("detect()", "the terminal (iTerm2, ShellFish, other), directly or in tmux", "kind"),
     ("Terminal.draws()", "whether an image is drawn here", "kind"),
@@ -1963,6 +1964,9 @@ from a shell it shows what it finds:
   record <FIXTURE>  edit, its input recorded into FIXTURE for --run-tests to
                 replay (replay/*.txt): a pasted image replaced by a fake PNG
   --run-tests [<filter>]   its tests (TAP), those whose title holds FILTER
+  --run-tests --list       the run list, nothing run: title TAB function
+  --run-tests --titles <FILE>   exactly the tests FILE names, a title per
+                line; a title no test has fails the run
   --version     the version, the git release when run in its own checkout,
                 and the build (the file's own hash)
 """
@@ -2033,8 +2037,14 @@ def main(argv: Sequence[str]) -> int:
     if args[0] == "--version":
         print(version_line())
         return 0
-    if args[0] == "--run-tests":
-        return run_tests(args[1] if len(args) > 1 else "")
+    if args[:2] == ["--run-tests", "--list"] and len(args) == 2:
+        print("".join(f"{title}\t{f.__name__}\n" for title, f in TESTS), end="")
+        return 0
+    if args[:2] == ["--run-tests", "--titles"] and len(args) == 3:
+        return run_titles(args[2])
+    if args[0] == "--run-tests" and len(args) <= 2:
+        pattern = args[1] if len(args) == 2 else ""
+        return run_tests([(title, f) for title, f in TESTS if pattern in title])
     if args[0] == "kind" and len(args) == 1:
         print(detect().said())
         return 0
@@ -3248,6 +3258,32 @@ def t_cli_unexpected(t: T) -> None:
             and "RuntimeError: planted" in trace, trace)
 
 
+def t_cli_run_list(t: T) -> None:
+    # the commit gate asks --list for the run list, then runs the tests a change picks by --titles
+    me = os.path.realpath(__file__)
+
+    def cli(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([sys.executable, "-I", "-S", me, "--run-tests", *args], capture_output=True, text=True,
+                              stdin=subprocess.DEVNULL, timeout=60)
+    listed = cli("--list")
+    t.check("--list: title TAB function per test, in order, nothing run, rc 0", listed.returncode == 0
+            and listed.stdout == "".join(f"{title}\t{f.__name__}\n" for title, f in TESTS), listed.stdout[:300])
+    kind = "kind: XTVERSION's answer names the terminal"
+    titles = os.path.join(t.tmp, "titles")
+    for lines, want_rc, want, what in (
+            (f"{kind}\n\n{kind}\n", 0, f"1..1\nok 1 - {kind}\n# 1/1 ok\n", "a title twice and a blank line: it runs once"),
+            ("", 0, "1..0\n# 0/0 ok\n", "an empty file: 1..0, rc 0"),
+            (f"{kind}\nkind: no such test\n", 1, f"1..1\nok 1 - {kind}\n# 1/1 ok\n# --titles: 1 title(s) name no "
+             "test of the run list -- 'kind: no such test'\n", "a title no test has: said, rc 1")):
+        with open(titles, "w", encoding="utf-8") as fh:
+            fh.write(lines)
+        got = cli("--titles", titles)
+        t.check(f"--titles, {what}", got.returncode == want_rc and got.stdout == want, f"[{got.returncode}] {got.stdout}")
+    gone = cli("--titles", os.path.join(t.tmp, "none"))
+    t.check("--titles of a file that is not there: ERROR 010, rc 1", gone.returncode == 1
+            and gone.stderr.startswith("ERROR 010 [1]: --run-tests --titles: "), gone.stderr)
+
+
 def t_import_light(t: T) -> None:
     folder = os.path.dirname(os.path.realpath(__file__))
     code = "import sys; sys.path.insert(0, sys.argv[1]); import my_term; print('traceback' in sys.modules)"
@@ -3796,6 +3832,7 @@ TESTS: Final[Sequence[tuple[str, Callable[[T], None]]]] = (
     ("show: inside tmux, no place found", t_show_tmux_no_place),
     ("cli: --version, errors, show", t_cli),
     ("cli: an unexpected failure, its trace in a file", t_cli_unexpected),
+    ("cli: --run-tests --list and --titles, as the commit gate asks them", t_cli_run_list),
     ("cli: import my_term loads only what every start needs", t_import_light),
     ("catalogue: no argument, README", t_catalogue),
     ("render: cells, paint, plain", t_render_cells),
@@ -3819,14 +3856,32 @@ TESTS: Final[Sequence[tuple[str, Callable[[T], None]]]] = (
     ("record: input recorded, a fixture without the image", t_record),
     ("replay: each recorded session in replay/ gives what it gave", t_replay),
     ("shipped alone: tests of the files beside my_term.py say they could not see them", t_shipped_alone),
-    ("guard: the run list", t_guard),
+    ("the suite: every test function is in the run list", t_guard),   # 'the suite:' -- run in every gated run
 )
 
 
-def run_tests(pattern: str) -> int:
-    """The tests whose title holds PATTERN, TAP: the plan, then ok / not ok
-    per test as it ends, each failed check under it. rc 0 when all passed."""
-    chosen = [(title, f) for title, f in TESTS if pattern in title]
+def run_titles(path: str) -> int:
+    """`--run-tests --titles FILE`: exactly the tests FILE names, a title per
+    line, each once, in the run list's order. A title no test has is said in
+    a line and fails the run: a gate never passes on a test it did not run."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            want = {line.rstrip("\n") for line in fh if line.strip()}
+    except OSError as e:
+        raise Err("010", f"--run-tests --titles: {path}: {e.strerror} -- name a file of test titles, "
+                         "one per line") from e
+    unknown = sorted(want - {title for title, _ in TESTS})
+    rc = run_tests([(title, f) for title, f in TESTS if title in want])
+    if unknown:
+        print(f"# --titles: {len(unknown)} title(s) name no test of the run list -- "
+              + "; ".join(repr(x) for x in unknown[:3]), flush=True)
+        return 1
+    return rc
+
+
+def run_tests(chosen: Sequence[tuple[str, Callable[[T], None]]]) -> int:
+    """The CHOSEN tests, TAP: the plan, then ok / not ok per test as it
+    ends, each failed check under it. rc 0 when all passed."""
     print(f"1..{len(chosen)}", flush=True)
     failed = 0
     for k, (title, f) in enumerate(chosen, 1):

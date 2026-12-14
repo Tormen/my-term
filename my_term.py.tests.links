@@ -1,0 +1,9 @@
+# my_term.py's links for the commit gate: <definition> TAB <test title> TAB <the case>
+# launcher: the lines outside every definition (the dispatch) -- the tests that run my_term.py as a program
+launcher	cli: --version, errors, show	runs my_term.py as a program
+launcher	cli: --run-tests --list and --titles, as the commit gate asks them	runs my_term.py as a program
+launcher	catalogue: no argument, README	runs my_term.py as a program
+launcher	render: sample from a shell	runs my_term.py as a program
+launcher	shipped alone: tests of the files beside my_term.py say they could not see them	runs my_term.py as a program
+# ask()'s wait: a terminal's answer later than it was echoed by the tty, in front of the next answer typed (TODO R)
+REPLY_WAIT	detect: answers that come late over ssh are waited for, never echoed	REPLY_WAIT 0.2 passed every test naming it
