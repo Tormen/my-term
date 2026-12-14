@@ -39,7 +39,7 @@ import urllib.parse
 from dataclasses import dataclass
 from typing import Callable, Final, Literal, Mapping, Sequence, TextIO
 
-VERSION: Final = "1.12"
+VERSION: Final = "1.13"
 NAME: Final = "my_term"
 
 Kind = Literal["iterm2", "shellfish", "other"]
@@ -331,6 +331,13 @@ class Prompt:
     applied. DISCARDS, the number of changes Q would throw away: when it
     is more than none, Q asks 'are you sure' first; n goes on reading.
 
+    WRITE, for a prompt that takes words: w is offered with its shared
+    label, [w]rite, and opens edit() as WRITE says -- my own editor, or
+    WRITE.editor -- pictures pasted in. read() returns w once something
+    was written, the text and its images in WRITTEN; thrown away or
+    empty, the key line is drawn again. Input that is no terminal: the
+    rest of w's line is the text. Without WRITE, w is a key like any.
+
     It reads STDIN and draws on STDOUT, text streams -- sys.stdin and
     sys.stdout as they are at each call, unless given -- so the key line
     lands in order with the tool's own lines on that stream, and a stream a
@@ -341,10 +348,13 @@ class Prompt:
                  stdin: TextIO | None = None, stdout: TextIO | None = None, *, mark: Mapping[str, str] | None = None,
                  quiet: Sequence[str] = (), style: str = "", width: int | None = None,
                  wrap_before: str = "", indent: int = 0, submenu: bool = False, chosen: str = "",
-                 discards: Callable[[], int] | None = None) -> None:
+                 discards: Callable[[], int] | None = None, write: Write | None = None) -> None:
         extra = {} if labels is None else dict(labels)
         marks = {} if mark is None else dict(mark)
-        keys = (*keys, KEY_ESC) if submenu and KEY_ESC not in keys else tuple(keys)
+        if write is not None and "w" in extra:
+            raise ValueError("write= offers w with its shared label")
+        keys = (*keys, "w") if write is not None and "w" not in keys else tuple(keys)
+        keys = (*keys, KEY_ESC) if submenu and KEY_ESC not in keys else keys
         if not keys or len(set(keys)) != len(keys):
             raise ValueError("keys must be nonempty and unique")
         if any(len(k) != 1 or not k.isprintable() for k in keys):
@@ -395,6 +405,25 @@ class Prompt:
         self.stdin, self.stdout = stdin, stdout
         self.pending = bytearray()
         self.discards = discards
+        self.write = write
+        self.written: Edited | None = None
+
+    def _write(self, line: str | None) -> bool:
+        """w's text written, into WRITTEN: whether there is any. LINE, w's
+        line when the input is no terminal: its rest is the text."""
+        assert self.write is not None
+        w = self.write
+        if line is None:
+            self._out().write("\n")
+            self._out().flush()
+            got = edit(w.what, w.keep_dir, w.text, w.images, info=w.info, editor=w.editor, stdin=self._in(),
+                       stdout=self._out())
+        else:
+            got = edit(w.what, w.keep_dir, stdin=io.StringIO(line[1:].strip()))
+        if got is None or not (got.text or got.images):
+            return False
+        self.written = got
+        return True
 
     def _sure(self, changes: int) -> bool:
         """Whether Q, which throws CHANGES changes away, is meant: asked
@@ -559,11 +588,12 @@ class Prompt:
         tty = self._in().isatty()
         fd = self._in().fileno() if tty else -1
         saved = termios.tcgetattr(fd) if tty else None
+        raw = termios.tcgetattr(fd) if tty else []
         if saved is not None:
-            raw = termios.tcgetattr(fd)
             raw[3] &= ~(termios.ECHO | termios.ICANON | termios.ISIG)
             raw[6][termios.VMIN], raw[6][termios.VTIME] = 1, 0
             termios.tcsetattr(fd, termios.TCSANOW, raw)
+        self.written = None
         try:
             if draw:
                 self.draw()
@@ -595,6 +625,17 @@ class Prompt:
                             and not self._sure(changes):
                         self.draw()
                         continue
+                    if key == "w" and self.write is not None:
+                        if saved is not None:           # the editor gets the terminal as the caller had it
+                            termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+                        try:
+                            wrote = self._write(None if tty else said)
+                        finally:
+                            if saved is not None:
+                                termios.tcsetattr(fd, termios.TCSANOW, raw)
+                        if not wrote:
+                            self.draw()
+                            continue
                     return key
                 if refused is None:
                     self._out().write("\a")
@@ -1026,6 +1067,19 @@ class Edited:
     IMAGES, the files, the Nth for `[image N]`."""
     text: str
     images: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Write:
+    """What a Prompt's w opens: edit() with WHAT, KEEP_DIR, INFO, EDITOR,
+    TEXT and IMAGES, as edit() takes them -- TEXT and IMAGES the words given
+    before, there to change (Prompt's WRITTEN, for a w pressed again)."""
+    what: str
+    keep_dir: str
+    info: str = ""
+    editor: str = ""
+    text: str = ""
+    images: tuple[str, ...] = ()
 
 
 def edit(what: str, keep_dir: str, text: str = "", images: Sequence[str] = (), info: str = "", editor: str = "",
@@ -1865,7 +1919,7 @@ CATALOGUE: Final[Sequence[tuple[str, str, str]]] = (     # what a tool can call:
     ("detect()", "the terminal (iTerm2, ShellFish, other), directly or in tmux", "kind"),
     ("Terminal.draws()", "whether an image is drawn here", "kind"),
     ("cell_size()", "a cell's height and width in pixels", ""),
-    ("Prompt(keys, labels)", "one key, no Enter: house labels, groups, marks, a submenu with ⎋", ""),
+    ("Prompt(keys, labels)", "one key, no Enter: house labels, groups, marks, w writes, ⎋ back", ""),
     ("widen(term, cols)", "the window made at least COLS wide", "widen 120"),
     ("Busy(text)", "a scanner beside slow work, then its result and time", "busy 3"),
     ("Frame()", "a full-screen view: alternate screen, clear(), left on exit", ""),
@@ -2456,6 +2510,95 @@ def t_prompt_quit(t: T) -> None:
     got = (p.read(), p.read())
     t.check("nothing typed: Q quits at once, unasked; q is quit", got == ("Q", "q") and "Are you sure" not in
             out.getvalue(), repr((got, out.getvalue())))
+
+
+def t_prompt_write(t: T) -> None:
+    # the user, 2026-12-08, of my-rollout's step prompt: 'please ensure that we always also have a w[rite] that opens
+    # an editor (or my-term editor) please!' -- every prompt that takes words offers w by write=, no code of its own
+    out = io.StringIO()
+    p = Prompt(("y", "n"), None, io.StringIO("w   my note\nw\ny\n"), out, write=Write("a note on #7", t.tmp))
+    got = (p.read(), p.written, p.read(), p.written)
+    t.check("write=: [w]rite drawn with its shared label", out.getvalue().startswith("[y]es [n]o [w]rite: "),
+            repr(out.getvalue()))
+    t.check("w returns the rest of its line as the text; a bare w writes nothing, the next answer is read",
+            got == ("w", Edited("my note", ()), "y", None), repr(got))
+    refused: list[str] = []
+    out = io.StringIO()
+    p = Prompt(("y", "n"), None, io.StringIO("w my note\ny\n"), out)
+    key = p.read(refused=refused.append)
+    t.check("no write=: no [w]rite, w refused", key == "y" and refused == ["w"] and "[w]" not in out.getvalue(),
+            repr((key, refused, out.getvalue())))
+    try:
+        Prompt(("y",), {"w": "words"}, write=Write("x", t.tmp), submenu=True)
+        t.check("write= keeps w's shared label, even in a submenu", False)
+    except ValueError:
+        pass
+    script = os.path.join(t.tmp, "editor.sh")
+    with open(script, "w") as fh:
+        fh.write('printf "my answer\\n" >> "$1"\n')
+    fake, saved = raw_pty()
+    try:
+        before = termios.tcgetattr(fake.slave)
+        p = Prompt(("y", "n"), None, *fake.streams(), write=Write("an answer", t.tmp, editor=f"sh {script}"))
+        os.write(fake.master, b"w")
+        key = p.read(wait=1)
+        mode = termios.tcgetattr(fake.slave)
+    finally:
+        termios.tcsetattr(fake.slave, termios.TCSANOW, saved)
+        fake.close()
+    t.check("a terminal: w opens the editor, its text in written", key == "w"
+            and p.written == Edited("my answer", ()), repr((key, p.written)))
+    t.check("a terminal: its mode as before the read", mode == before, repr(mode))
+
+
+def t_prompt_write_again(t: T) -> None:
+    # the real case: py/my-ai's walk says '[w]rite (press w again to see / change your answer)' -- w again must open
+    # on that answer, with its image, not on an empty page
+    img = os.path.join(t.tmp, "shot.png")
+    with open(img, "wb") as fh:
+        fh.write(b"\x89PNG\r\n\x1a\n")
+    seen = os.path.join(t.tmp, "seen.md")
+    script = os.path.join(t.tmp, "look.sh")
+    with open(script, "w") as fh:
+        fh.write(f'cat "$1" > "{seen}"\n')
+    p = Prompt(("y", "n"), None, io.StringIO(""), io.StringIO(),
+               write=Write("an answer", t.tmp, editor=f"sh {script}", text="see [image 1]", images=(img,)))
+    wrote = p._write(None)   # pyright: ignore[reportPrivateUsage] -- w's own path, no terminal to press it on
+    with open(seen, encoding="utf-8") as fh:
+        page = fh.read()
+    t.check("w again: the editor opens on the answer and its image, kept unchanged when saved as is",
+            wrote and p.written == Edited("see [image 1]", (img,)) and f"[image 1]: {img}" in page
+            and page.rstrip("\n").endswith("see [image 1]"), repr((wrote, p.written, page)))
+    p = Prompt(("y", "n"), None, io.StringIO(""), io.StringIO(), write=Write("an answer", t.tmp, editor=f"sh {script}"))
+    wrote = p._write(None)   # pyright: ignore[reportPrivateUsage]
+    t.check("no text given: the editor opens empty and nothing is written", not wrote and p.written is None,
+            repr((wrote, p.written)))
+
+
+def t_prompt_write_own(t: T) -> None:
+    fake, saved = raw_pty()
+    fcntl.ioctl(fake.slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+    got: list[object] = []
+    p = Prompt(("y", "n"), None, *fake.streams(), write=Write("an answer", os.path.join(t.tmp, "keep")))
+
+    def run() -> None:
+        try:
+            got.extend([p.read(), p.written, p.read()])
+        except (Exception, KeyboardInterrupt) as e:     # noqa: BLE001 -- the test reads what it raised
+            got.append(e)
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    for part in (b"w", b"hello", b"\x13", b"w", b"\x1b", b"ZQ", b"y"):
+        time.sleep(0.15)
+        os.write(fake.master, part)
+    worker.join(5)
+    if worker.is_alive():
+        os.write(fake.master, b"\x03")
+        worker.join(5)
+    termios.tcsetattr(fake.slave, termios.TCSANOW, saved)
+    fake.close()
+    t.check("my own editor: w, hello, Ctrl+S gives w and the text; w thrown away (ZQ) reads on, y",
+            got == ["w", Edited("hello", ()), "y"], repr(got))
 
 
 def t_prompt_submenu(t: T) -> None:
@@ -3585,6 +3728,9 @@ TESTS: Final[Sequence[tuple[str, Callable[[T], None]]]] = (
     ("prompt: the key chosen before, its letter green", t_prompt_chosen),
     ("prompt: alias discard and resize", t_prompt_controls),
     ("prompt: q quits, Q cancels and asks when typed work would be lost, C is no key", t_prompt_quit),
+    ("prompt: write= offers w, the editor behind it", t_prompt_write),
+    ("prompt: w again opens on the words given before", t_prompt_write_again),
+    ("prompt: w in my own editor on a terminal", t_prompt_write_own),
     ("prompt: split input and terminal mode", t_prompt_fragments),
     ("prompt: Esc, Return, Ctrl-D, page keys", t_prompt_keys),
     ("prompt: input that is no terminal, a key per line", t_prompt_pipe),

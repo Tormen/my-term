@@ -17,7 +17,7 @@ my_term: what a tool can call (demo: python3 my_term.py <demo>)
   detect()               the terminal (iTerm2, ShellFish, other), directly or in tmux      kind
   Terminal.draws()       whether an image is drawn here                                    kind
   cell_size()            a cell's height and width in pixels
-  Prompt(keys, labels)   one key, no Enter: house labels, groups, marks, a submenu with ⎋
+  Prompt(keys, labels)   one key, no Enter: house labels, groups, marks, w writes, ⎋ back
   widen(term, cols)      the window made at least COLS wide                                widen 120
   Busy(text)             a scanner beside slow work, then its result and time              busy 3
   Frame()                a full-screen view: alternate screen, clear(), left on exit
@@ -52,6 +52,10 @@ with my_term.Busy("sending your 1 answer to ada") as b:    # a scanner beside it
 
 prompt = my_term.Prompt(("y", "n", "r", "q", "Q"), {"r": "run"}, discards=lambda: len(pending))
 key = prompt.read()              # [y]es [n]o [r]un [q]uit [Q] cancel: ; no Enter; Q asks while pending holds any
+
+prompt = my_term.Prompt(("y", "n"), write=my_term.Write("your answer to #7", keep_dir, editor=conf_editor))
+if prompt.read() == "w":         # [y]es [n]o [w]rite: ; w opened the editor
+    send(prompt.written.text, prompt.written.images)
 
 if not my_term.widen(term, 100):
     sys.exit("needs a window 100 columns wide")   # the caller's own words
@@ -114,6 +118,13 @@ if got is not None:              # None: thrown away (ZQ or :q!, or the editor e
   callback can report it and redraw. `read(wake=fd)` returns `KEY_WAKE` the moment the file descriptor `fd` (the
   caller's background work writes to it) is readable and no key is, its bytes left for the caller to read; a key
   typed wins, and a key begun is finished first. The caller handles what each accepted key does.
+- `Prompt(..., write=Write(what, keep_dir, info="", editor="", text="", images=()))`, for every prompt that
+  takes words: `w` is offered with its shared label, `[w]rite`, and opens `edit()` with those arguments -- my own
+  editor, or the tool's configured `editor` -- pictures pasted in, `text` and `images` there to change (for `w`
+  pressed again: `Write(..., text=prompt.written.text, images=prompt.written.images)`). `read()` returns `w` once
+  something was written, the text and its images in `prompt.written` (an `Edited`); thrown away or empty, the key
+  line is drawn again. Input that is no terminal: the rest of `w`'s line is the text. Without `write=`, `w` is a
+  key like any.
 - `Prompt(..., submenu=True)`: a prompt entered from another (my-docs sort's `e`) offers its keys and ⎋ (back to
   the one above) and nothing else, so its labels may name house keys: `[c]ountry [y] type [n]ame [⎋] back`.
 - `Prompt(..., mark={"y": "✅ (recommended)"})` adds a mark after the shared label; `quiet="g"` accepts an
