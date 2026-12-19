@@ -14,23 +14,24 @@ under "Use", each demo under "From a shell":
 
 ```
 my_term: what a tool can call (demo: python3 my_term.py <demo>)
-  detect()               the terminal (iTerm2, ShellFish, other), directly or in tmux      kind
-  Terminal.draws()       whether an image is drawn here                                    kind
-  cell_size()            a cell's height and width in pixels
-  Prompt(keys, labels)   one key, no Enter: house labels, groups, marks, w writes, ⎋ back
-  line(prompt, value)    one line edited in place: Tab completes from choices, ⎋
-  widen(term, cols)      the window made at least COLS wide                                widen 120
-  Busy(text)             a scanner beside slow work, then its result and time              busy 3
-  Frame()                a full-screen view: alternate screen, clear(), left on exit
-  render(text, width)    Markdown as lines: bold, italic, lists, boxes, tables, fences     sample
-  wrap(text, width)      literal text as lines: wrapped at words, never Markdown
-  paint(text, how)       red, yellow, green, dim, bold or italic                           sample
-  plain(text)            the text without escape codes
-  cells(text)            the cells it takes: wide characters, emoji, codes
-  image_from(text, dir)  a pasted image (a path, base64) as a file, else None
-  show(term, png, ...)   a PNG drawn at a place on the screen                              show <PNG>
-  clear_images(term)     every picture show() drew taken off the screen
-  edit(what, keep_dir)   free text: arrows across lines, vi keys, images pasted            edit
+  detect()                    the terminal (iTerm2, ShellFish, other), directly or in tmux      kind
+  Terminal.draws()            whether an image is drawn here                                    kind
+  cell_size()                 a cell's height and width in pixels
+  Prompt(keys, labels)        one key, no Enter: house labels, groups, marks, w writes, ⎋ back
+  line(prompt, value)         one line edited in place: Tab completes from choices, ⎋
+  widen(term, cols)           the window made at least COLS wide                                widen 120
+  Busy(text)                  a scanner beside slow work, then its result and time              busy 3
+  Frame()                     a full-screen view: alternate screen, clear(), left on exit
+  render(text, width)         Markdown as lines: bold, italic, lists, boxes, tables, fences     sample
+  wrap(text, width)           literal text as lines: wrapped at words, never Markdown
+  paint(text, how)            red, yellow, green, dim, bold or italic                           sample
+  Terminal.mark(text, level)  a level of PRIORITY or TRAFFIC_LIGHT, never in the text's colour  sample
+  plain(text)                 the text without escape codes
+  cells(text)                 the cells it takes: wide characters, emoji, codes
+  image_from(text, dir)       a pasted image (a path, base64) as a file, else None
+  show(term, png, ...)        a PNG drawn at a place on the screen                              show <PNG>
+  clear_images(term)          every picture show() drew taken off the screen
+  edit(what, keep_dir)        free text: arrows across lines, vi keys, images pasted            edit
 ```
 
 ## Use
@@ -248,6 +249,19 @@ if got is not None:              # None: thrown away (ZQ or :q!, or the editor e
 - **`paint(text, how)`**: TEXT in one of the house's colours -- `red` (attention now), `yellow` (attention that
   can wait), `green` (ok, done) -- or `dim` (secondary: a source, a date, a raw value), `bold` or `italic`.
   Markdown has no colour: a tool paints, and `render()` measures painted text without its codes.
+  **`Terminal.mark(text, level)`**: TEXT marked as a level -- asked by its meaning, never by a colour -- of one of
+  two scales:
+
+  | scale | levels, lowest first |
+  |---|---|
+  | `PRIORITY` -- how much a thing matters | `low` grey, `normal` the terminal's own text colour, `high` yellow, `urgent` red |
+  | `TRAFFIC_LIGHT` -- how a thing stands | `ok` green, `check` (check needed) yellow, `attention` (now) red |
+
+  A level whose colour has the hue of the terminal's own text colour (`detect()` asks it, OSC 10) is drawn in a
+  highlight instead, which always differs from it: `low` dim, any other reverse video -- so no level ever looks
+  like normal text, and a scale's levels never look alike. Not known (inside tmux, which would answer for itself,
+  or nothing answered): the colours stand. Not a terminal (piped, captured): the text unmarked. Leading spaces
+  stay plain, and the mark holds across the text's own codes (a bold word inside).
   **`plain(text)`**: TEXT without escape codes. **`cells(text)`**: the cells it takes -- a wide character two,
   an escape code none, a character followed by U+FE0F (`⚠️`) as many as `detect()` measured -- two until it has
   (iTerm2 draws two, ShellFish 2026.36 fewer): a tool that draws `⚠️` in a table calls `detect()` first.
@@ -274,13 +288,14 @@ usage: my_term.py [-h] [--version] [--run-tests [<filter> | --list | --titles <F
 ```
 
 - `python3 my_term.py` -- what a tool can call, the list above.
-- `python3 my_term.py kind` -- the terminal, what named it, whether images are drawn.
+- `python3 my_term.py kind` -- the terminal, what named it, its own text colour and that colour's hue when it
+  said them (`text #c7c7c7 grey`), whether images are drawn.
 - `python3 my_term.py show <PNG>` -- draws it 20 cells wide, or says why not.
 - `python3 my_term.py widen <COLUMNS>` -- asks the terminal for a window that wide: `widen 120: 120 columns
   (was 90) -- fits`, rc 0; rc 1 when it stays narrower.
 - `python3 my_term.py busy <SECONDS>` -- the busy line with its scanner for that long, then `busy 3 -- done, 3s`.
-- `python3 my_term.py sample` -- one of everything `render()` draws, each colour by name and a double-height
-  line, to check a terminal by eye: does the table's border line up beside `⚠️` (measured by `detect()` first),
+- `python3 my_term.py sample` -- one of everything `render()` draws, each colour and each level `mark()` draws
+  here by name, and a double-height line, to check a terminal by eye: does the table's border line up beside `⚠️` (measured by `detect()` first),
   does italic show, is the double-height line two rows tall?
 - `python3 my_term.py edit [<EDITOR>]` -- write a text, paste images into it, then it and its images' files are
   printed; in EDITOR (`vim`) when given. Nothing is kept but the pasted images' files.

@@ -17,6 +17,7 @@ import ast
 import base64
 import binascii
 import codecs
+import colorsys
 import fcntl
 import hashlib
 import io
@@ -55,6 +56,9 @@ DSR: Final = b"\x1b[6n"                 # "where is the cursor?" -- answered ESC
 XTVERSION_ANSWER: Final = re.compile(rb"\x1bP>\|([^\x1b]*)\x1b\\")
 DA1_ANSWER: Final = re.compile(rb"\x1b\[\?[0-9;]*c")
 DSR_ANSWER: Final = re.compile(rb"\x1b\[([0-9]+);([0-9]+)R")
+OSC10: Final = b"\x1b]10;?\x1b\\"      # "what is your text colour?" -- answered ESC ] 10;rgb:<r>/<g>/<b> ST or BEL
+FOREGROUND_ANSWER: Final = re.compile(
+    rb"\x1b\]10;rgb:([0-9a-fA-F]{1,4})/([0-9a-fA-F]{1,4})/([0-9a-fA-F]{1,4})(?:\x1b\\|\x07)")
 # ⚠️ between two cursor reports, then wiped: the cursor saved before it put back, the line cleared from there
 EMOJI_MEASURE: Final = b"\x1b7" + DSR + "⚠️".encode() + DSR + b"\x1b8\x1b[K"
 CELL_SIZE_ANSWER: Final = re.compile(rb"\x1b\[6;([0-9]+);([0-9]+)t")
@@ -102,6 +106,7 @@ class Terminal:
     passthrough: bool       # tmux lets an escape sequence through to the terminal (allow-passthrough on|all)
     at_terminal: bool       # stdin and stdout are a terminal
     emoji_cells: int = 2    # the cells ⚠️ (a character, then U+FE0F) moved the cursor: 2 unless measured otherwise
+    foreground: tuple[int, int, int] | None = None    # its own text colour (OSC 10), 0-255 each; None: not known
 
     def draws(self) -> bool:
         """An image can be drawn here: a terminal that draws kitty's
@@ -111,15 +116,38 @@ class Terminal:
             return False
         return not self.tmux or (self.passthrough and self.kind in DRAWS_THROUGH_TMUX)
 
+    def mark(self, text: str, level: Level) -> str:
+        """TEXT marked as LEVEL, a level of PRIORITY or TRAFFIC_LIGHT: in
+        its colour (LEVEL_STYLES) -- or, where this terminal's own text
+        colour has that colour's hue, in its highlight (dim, reverse video),
+        so no level looks like normal text; normal is that text colour.
+        Its leading spaces stay plain, and each stretch between TEXT's own
+        codes is marked on its own, so a bold word inside does not end the
+        mark. Not a terminal (piped, captured): TEXT unmarked."""
+        colour, highlight = LEVEL_STYLES[level]
+        if not self.at_terminal or not colour:
+            return text
+        how = highlight if self.foreground is not None and hue_of(self.foreground) == colour else colour
+        body = text.lstrip(" ")
+        parts = SGR_SPLIT.split(body)        # the codes at the odd places
+        return text[:len(text) - len(body)] + "".join(
+            _styled(part, how) if k % 2 == 0 and part else part for k, part in enumerate(parts))
+
     def said(self) -> str:
         """One line for a tool's -V: what the terminal is, what named it,
-        and whether images are drawn -- if not, why not."""
+        its own text colour when it said it (the hue mark() keeps apart
+        from), and whether images are drawn -- if not, why not."""
         if not self.at_terminal:
             named = "not a terminal"
         elif self.answer:
             named = f"{'tmux client_termtype' if self.tmux else 'XTVERSION'} {self.answer!r}"
             named += "" if self.emoji_cells == 2 else f", ⚠️ {self.emoji_cells} cell{'s' * (self.emoji_cells != 1)}"
         else:
+            named = ""
+        if self.foreground is not None:
+            r, g, b = self.foreground
+            named += f"{', ' * bool(named)}text #{r:02x}{g:02x}{b:02x} {hue_of(self.foreground)}"
+        if not named:
             named = f"no answer in {REPLY_WAIT:g} s" if not self.tmux else "tmux names no terminal"
         where = f", inside tmux (passthrough {'on' if self.passthrough else 'off'})" if self.tmux else ""
         if self.draws():
@@ -205,7 +233,10 @@ def detect(env: Mapping[str, str] | None = None, fd_in: int = 0, fd_out: int = 1
     Directly, the same question also measures ⚠️: written between two
     cursor reports (DSR), then wiped (the cursor put back, the line cleared
     from there on); the columns it moved are what cells() counts for it from
-    then on -- 2 when not measured (tmux, no answer, the line wrapped)."""
+    then on -- 2 when not measured (tmux, no answer, the line wrapped).
+    And it asks the terminal's own text colour (OSC 10), which
+    Terminal.mark() keeps every level apart from -- unknown (None) inside
+    tmux, which would answer for itself, and where nothing answers."""
     env = os.environ if env is None else env
     tmux = bool(env.get("TMUX"))
     EMOJI_CELLS[0] = 2
@@ -218,13 +249,36 @@ def detect(env: Mapping[str, str] | None = None, fd_in: int = 0, fd_out: int = 1
             said = ""
         answer, _, passthrough = said.rstrip("\n").partition("\t")
         return Terminal(kind_of(answer), answer, True, passthrough in ("on", "all"), True)
-    got = ask(XTVERSION + EMOJI_MEASURE + DA1, DA1_ANSWER, fd_in, fd_out)
+    got = ask(XTVERSION + OSC10 + EMOJI_MEASURE + DA1, DA1_ANSWER, fd_in, fd_out)
     m = XTVERSION_ANSWER.search(got)
     answer = m.group(1).decode("utf-8", "replace") if m else ""
     at = [(int(row), int(col)) for row, col in DSR_ANSWER.findall(got)]
     if len(at) == 2 and at[0][0] == at[1][0] and at[1][1] - at[0][1] in (1, 2):
         EMOJI_CELLS[0] = at[1][1] - at[0][1]
-    return Terminal(kind_of(answer), answer, False, False, True, EMOJI_CELLS[0])
+    fg = FOREGROUND_ANSWER.search(got)
+    return Terminal(kind_of(answer), answer, False, False, True, EMOJI_CELLS[0], rgb_of(fg) if fg else None)
+
+
+def rgb_of(answer: re.Match[bytes]) -> tuple[int, int, int]:
+    """The colour in an OSC 10 ANSWER, 0-255 each: a component has 1 to 4
+    hex digits, scaled by their count -- ffff, ff and f are all full."""
+    r, g, b = (round(int(x, 16) * 255 / (16 ** len(x) - 1)) for x in answer.groups())
+    return r, g, b
+
+
+def hue_of(rgb: tuple[int, int, int]) -> Hue:
+    """The colour a person sees in RGB (0-255 each), as near as the levels
+    need it: grey (little colour, neither near black nor near white), red,
+    yellow (orange among it) or green; anything else is 'other'."""
+    hi, lo = max(rgb) / 255, min(rgb) / 255
+    if hi - lo < 0.15:
+        return "grey" if 0.25 <= (hi + lo) / 2 <= 0.85 else "other"
+    degrees = colorsys.rgb_to_hsv(*(c / 255 for c in rgb))[0] * 360
+    if degrees < 20 or degrees >= 330:
+        return "red"
+    if degrees < 75:
+        return "yellow"
+    return "green" if degrees < 165 else "other"
 
 
 def cell_size(env: Mapping[str, str] | None = None, fd_in: int = 0, fd_out: int = 1,
@@ -1856,9 +1910,23 @@ Paint = Literal["red", "yellow", "green", "dim", "bold", "italic"]
 PAINTS: Final[tuple[Paint, ...]] = ("red", "yellow", "green", "dim", "bold", "italic")
 # each style's SGR codes, on and off: red attention now, yellow attention that can wait, green ok
 SGR: Final[Mapping[str, tuple[int, int]]] = {
-    "bold": (1, 22), "dim": (2, 22), "italic": (3, 23), "underline": (4, 24),
-    "red": (31, 39), "green": (32, 39), "yellow": (33, 39)}
+    "bold": (1, 22), "dim": (2, 22), "italic": (3, 23), "underline": (4, 24), "reverse": (7, 27),
+    "red": (31, 39), "green": (32, 39), "yellow": (33, 39), "grey": (90, 39)}
+# the two scales a tool marks a level on (Terminal.mark) -- by its meaning, never by a colour: PRIORITY how much a
+# thing matters, TRAFFIC_LIGHT how a thing stands
+Priority = Literal["low", "normal", "high", "urgent"]
+Light = Literal["ok", "check", "attention"]
+Level = Union[Priority, Light]
+PRIORITY: Final[tuple[Priority, ...]] = ("low", "normal", "high", "urgent")
+TRAFFIC_LIGHT: Final[tuple[Light, ...]] = ("ok", "check", "attention")
+Hue = Literal["grey", "red", "yellow", "green", "other"]
+# each level's colour (an SGR style, named for its hue), and the highlight that stands in for it where the
+# terminal's own text colour has that hue -- one that always differs from it; normal is that text colour itself
+LEVEL_STYLES: Final[Mapping[Level, tuple[str, str]]] = {
+    "low": ("grey", "dim"), "normal": ("", ""), "high": ("yellow", "reverse"), "urgent": ("red", "reverse"),
+    "ok": ("green", "reverse"), "check": ("yellow", "reverse"), "attention": ("red", "reverse")}
 SGR_CODE: Final = re.compile(r"\x1b\[([0-9;]*)m")
+SGR_SPLIT: Final = re.compile(r"(\x1b\[[0-9;]*m)")     # split: the text between SGR codes, each code kept
 TOKEN: Final = re.compile(ESCAPE.pattern + r"|.", re.S)        # an escape code whole, else one character
 CODE_SPAN: Final = re.compile(r"(`[^`]*`)")
 BOLD: Final = re.compile(r"\*\*(?=\S)(.+?)(?<=\S)\*\*")
@@ -1934,7 +2002,7 @@ def _carry(rows: Sequence[str]) -> list[str]:
                     state["weight"] = p
                 elif p == 22:
                     state.pop("weight", None)
-                elif p in (3, 23, 4, 24):
+                elif p in (3, 23, 4, 24, 7, 27):
                     if p < 20:
                         state[str(p)] = p
                     else:
@@ -2143,6 +2211,7 @@ CATALOGUE: Final[Sequence[tuple[str, str, str]]] = (     # what a tool can call:
     ("render(text, width)", "Markdown as lines: bold, italic, lists, boxes, tables, fences", "sample"),
     ("wrap(text, width)", "literal text as lines: wrapped at words, never Markdown", ""),
     ("paint(text, how)", "red, yellow, green, dim, bold or italic", "sample"),
+    ("Terminal.mark(text, level)", "a level of PRIORITY or TRAFFIC_LIGHT, never in the text's colour", "sample"),
     ("plain(text)", "the text without escape codes", ""),
     ("cells(text)", "the cells it takes: wide characters, emoji, codes", ""),
     ("image_from(text, dir)", "a pasted image (a path, base64) as a file, else None", ""),
@@ -2166,11 +2235,13 @@ The one module that knows the terminal (iTerm2, Secure ShellFish; directly or
 inside tmux). Tools import it; with no argument it lists what a tool can call;
 from a shell it shows what it finds:
 
-  kind          the terminal, what named it, and whether images are drawn
+  kind          the terminal, what named it, its text colour, and whether
+                images are drawn
   show <PNG>    draw the PNG at the cursor, {20} cells wide -- or say why not
   widen <COLUMNS>   ask the terminal for a window that wide; rc 0 when it is
   busy <SECONDS>    the busy line with its scanner for that long, then its result
-  sample        one of everything render() draws, to check this terminal by eye
+  sample        the paints, the levels mark() draws here, and one of everything
+                render() draws, to check this terminal by eye
   edit [<EDITOR>]   write a text, images pasted in -- in EDITOR ('vim') when
                 given -- then print it and its images' files
   record <FIXTURE>  edit, its input recorded into FIXTURE for --run-tests to
@@ -2284,9 +2355,9 @@ def main(argv: Sequence[str]) -> int:
         return 0
     if args[0] == "sample" and len(args) == 1:
         style = sys.stdout.isatty()
-        if style:
-            detect()            # measures ⚠️ here, so the table's border lines up
+        term = detect()         # measures ⚠️ here, so the table's border lines up; asks the text colour for mark()
         print(" ".join(paint(how, how) if style else how for how in PAINTS))
+        print("   ".join(" ".join(term.mark(level, level) for level in scale) for scale in (PRIORITY, TRAFFIC_LIGHT)))
         print("\n".join(render(SAMPLE, min(shutil.get_terminal_size().columns, 100), style).lines))
         if style:
             print(DOUBLE_HEIGHT)
@@ -3315,6 +3386,64 @@ def t_detect_not_a_terminal(t: T) -> None:
     t.check("said so", "not a terminal" in term.said(), term.said())
 
 
+def t_mark_foreground(t: T) -> None:
+    def asked(osc10: bytes) -> tuple[Terminal, bytes]:
+        # answered in the order asked, as a terminal does: OSC 10's before DA1's, which ends the read
+        answers = {XTVERSION: [b"\x1bP>|iTerm2 3.7.7\x1b\\"], OSC10: [osc10] if osc10 else [],
+                   DA1: [b"\x1b[?62;4c"]}
+        fake = FakeTerminal(answers)
+        try:
+            return detect({}, fake.slave, fake.slave, run=lambda w: ""), fake.close()
+        finally:
+            EMOJI_CELLS[0] = 2
+    yellow, seen = asked(b"\x1b]10;rgb:ffff/ffff/0000\x1b\\")
+    t.check("OSC 10 asked with XTVERSION", OSC10 in seen, repr(seen))
+    t.check("default text yellow: read as such, said in -V's line", yellow.foreground == (255, 255, 0)
+            and "text #ffff00 yellow" in yellow.said(), yellow.said())
+    t.check("default text yellow: PRIORITY high in reverse video, never in yellow",
+            yellow.mark("x", "high") == "\x1b[7mx\x1b[27m", repr(yellow.mark("x", "high")))
+    t.check("... TRAFFIC_LIGHT check too; urgent and attention still red", yellow.mark("x", "check")
+            == "\x1b[7mx\x1b[27m" and yellow.mark("x", "urgent") == yellow.mark("x", "attention") == "\x1b[31mx\x1b[39m",
+            repr([yellow.mark("x", lv) for lv in ("check", "urgent", "attention")]))
+    grey, _ = asked(b"\x1b]10;rgb:c7c7/c7c7/c7c7\x07")
+    t.check("default text light grey (BEL-ended): PRIORITY low dim, never grey", grey.foreground == (199, 199, 199)
+            and grey.mark("x", "low") == "\x1b[2mx\x1b[22m", repr((grey.foreground, grey.mark("x", "low"))))
+    silent, _ = asked(b"")
+    t.check("no answer: the colours stand -- high yellow, low grey", silent.foreground is None
+            and silent.mark("x", "high") == "\x1b[33mx\x1b[39m" and silent.mark("x", "low") == "\x1b[90mx\x1b[39m"
+            and "text #" not in silent.said(), repr((silent, silent.mark("x", "high"))))
+    short = FOREGROUND_ANSWER.search(b"\x1b]10;rgb:ff/80/0\x07")
+    t.check("two hex digits a component, or one: scaled alike", short is not None and rgb_of(short) == (255, 128, 0),
+            repr(short))
+    piped = Terminal("other", "", False, False, False, foreground=(255, 255, 0))
+    t.check("not a terminal: the text unmarked", all(piped.mark("x", lv) == "x" for lv in (*PRIORITY, *TRAFFIC_LIGHT)))
+
+
+def t_mark_scales(t: T) -> None:
+    texts: list[tuple[int, int, int] | None] = [None, (255, 255, 0), (205, 0, 0), (0, 205, 0), (199, 199, 199),
+                                                (255, 255, 255), (0, 0, 0)]
+    for fg in texts:
+        term = Terminal("iterm2", "iTerm2 3.7.7", False, False, True, foreground=fg)
+        for scale in (PRIORITY, TRAFFIC_LIGHT):
+            marks = [term.mark("x", level) for level in scale]
+            t.check(f"text {fg}: the levels of {'/'.join(scale)} pairwise different", len(set(marks)) == len(scale),
+                    repr(marks))
+            t.check(f"text {fg}: only normal unmarked", [m == "x" for m in marks]
+                    == [level == "normal" for level in scale], repr(marks))
+    term = Terminal("iterm2", "iTerm2 3.7.7", False, False, True)
+    got = term.mark("  a \x1b[1mbold\x1b[22m b", "low")
+    t.check("indent plain; the mark held across a bold word inside",
+            got == "  \x1b[90ma \x1b[39m\x1b[1m\x1b[90mbold\x1b[39m\x1b[22m\x1b[90m b\x1b[39m", repr(got))
+    rows = _carry(["\x1b[7mlong", "rest\x1b[27m"])
+    t.check("reverse video carried onto a wrapped row", rows == ["\x1b[7mlong\x1b[0m", "\x1b[7mrest\x1b[27m"],
+            repr(rows))
+    hues = {(255, 255, 0): "yellow", (199, 196, 0): "yellow", (255, 128, 0): "yellow", (205, 0, 0): "red",
+            (255, 0, 64): "red", (0, 205, 0): "green", (0, 0, 255): "other", (0, 205, 205): "other",
+            (104, 104, 104): "grey", (199, 199, 199): "grey", (255, 255, 255): "other", (0, 0, 0): "other"}
+    wrong = {rgb: hue_of(rgb) for rgb, hue in hues.items() if hue_of(rgb) != hue}
+    t.check("hue_of: yellow, red, green, grey as a person sees them", not wrong, repr(wrong))
+
+
 def t_image_from_file(t: T) -> None:
     keep = os.path.join(t.tmp, "keep")
     png = os.path.join(t.tmp, "a shot.png")
@@ -4206,6 +4335,8 @@ TESTS: Final[Sequence[tuple[str, Callable[[T], None]]]] = (
     ("detect: a silent terminal is other, after the wait", t_detect_silent),
     ("detect: inside tmux, tmux is asked", t_detect_tmux),
     ("detect: not a terminal", t_detect_not_a_terminal),
+    ("mark: the terminal's text colour (OSC 10) never a level's", t_mark_foreground),
+    ("mark: each scale's levels pairwise different, whatever the text colour", t_mark_scales),
     ("paste: a path to an image file here", t_image_from_file),
     ("paste: a path from another machine", t_image_from_elsewhere),
     ("paste: base64 becomes a kept file", t_image_from_base64),
