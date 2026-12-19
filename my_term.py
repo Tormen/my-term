@@ -37,7 +37,7 @@ import time
 import unicodedata
 import urllib.parse
 from dataclasses import dataclass
-from typing import Callable, Final, Literal, Mapping, Sequence, TextIO
+from typing import Any, Callable, Final, Literal, Mapping, Sequence, TextIO
 
 VERSION: Final = "1.13"
 NAME: Final = "my_term"
@@ -317,7 +317,105 @@ def keys_text(keys: Sequence[str]) -> str:
     return " ".join(f"{run[0]}-{run[-1]}" if len(run) >= 3 else " ".join(run) for run in runs)
 
 
-class Prompt:
+def key_mode(fd: int) -> tuple[list[Any], list[Any]]:
+    """The terminal FD put in the mode keys are read in, one at a time --
+    no echo, no line buffering, Ctrl-C a key -- and its mode before, to put
+    back with TCSADRAIN. Set with TCSANOW, never TCSAFLUSH: what was typed
+    ahead stays, the first keys read."""
+    saved = termios.tcgetattr(fd)
+    mode = termios.tcgetattr(fd)
+    mode[3] &= ~(termios.ECHO | termios.ICANON | termios.ISIG)
+    mode[6][termios.VMIN], mode[6][termios.VTIME] = 1, 0
+    termios.tcsetattr(fd, termios.TCSANOW, mode)
+    return saved, mode
+
+
+class _Keys:
+    """Keys read from STDIN, a terminal, one at a time: escape sequences by
+    SEQUENCES, a lone ESC the Esc key, a terminal's answer no key, a UTF-8
+    character whole -- what is incomplete stays PENDING for the next read.
+    STDIN is sys.stdin as it is at each call, unless given."""
+
+    def __init__(self, stdin: TextIO | None) -> None:
+        self.stdin = stdin
+        self.pending = bytearray()
+
+    def _in(self) -> TextIO:
+        return sys.stdin if self.stdin is None else self.stdin
+
+    def _byte(self, wait: float | None, wake: int | None = None) -> bytes | None:
+        """The next byte of input: what a question to the terminal left
+        typed ahead first. None when none came within WAIT seconds (None:
+        no limit); b"" at the end of the input; WOKE when the file
+        descriptor WAKE is readable and no input is, nothing read from it."""
+        if TYPED_AHEAD:
+            byte = bytes(TYPED_AHEAD[:1])
+            del TYPED_AHEAD[:1]
+            return recorded(byte)
+        fd = self._in().fileno()
+        ready = select.select([fd] if wake is None else [fd, wake], [], [], wait)[0]
+        if not ready:
+            return None
+        if fd not in ready:
+            return WOKE
+        return recorded(os.read(fd, 1))
+
+    def _key(self, byte: bytes) -> tuple[str, str] | None:
+        """BYTE from a terminal added to what is pending: the key it
+        completes ('' for none known) and the text it came as; None while it
+        is incomplete. A lone ESC is the Esc key when nothing follows it
+        within ESC_WAIT; a control string is no key (_string)."""
+        if not byte:
+            raise EOFError("terminal input closed")
+        if byte in (b"\x03", b"\x04"):
+            self.pending.clear()
+            if byte == b"\x03":
+                raise KeyboardInterrupt
+            raise EOFError("Ctrl-D")
+        self.pending.extend(byte)
+        if string_opens(self.pending.decode("latin-1")):
+            return self._string()
+        if self.pending[0] == 27:
+            if len(self.pending) == 1:
+                follows = self._byte(ESC_WAIT)
+                if follows:
+                    return self._key(follows)
+                key = KEY_ESC
+            elif self.pending[1] in (ord("["), ord("O")) and (len(self.pending) < 3 or
+                                                               not 0x40 <= self.pending[-1] <= 0x7e):
+                return None
+            else:
+                key = SEQUENCES.get(bytes(self.pending), "")
+        elif bytes(self.pending) in (b"\r", b"\n"):
+            key = KEY_RETURN
+        else:
+            try:
+                key = self.pending.decode("utf-8")
+            except UnicodeDecodeError as e:
+                if e.reason == "unexpected end of data" and len(self.pending) < 4:
+                    return None
+                key = ""
+        said = bytes(self.pending).decode("utf-8", "replace")
+        self.pending.clear()
+        return key, said
+
+    def _string(self) -> None:
+        """The control string pending, read to its end and dropped: a
+        terminal's answer, never a key, no bell. Its rest may take
+        ANSWER_WAIT per byte; one that stops coming (Alt and _ typed) is
+        dropped as far as it came. Ctrl-C inside it still interrupts."""
+        while not string_done(self.pending.decode("latin-1")):
+            follows = self._byte(ANSWER_WAIT)
+            if not follows:
+                break
+            if follows == b"\x03":
+                self.pending.clear()
+                raise KeyboardInterrupt
+            self.pending.extend(follows)
+        self.pending.clear()
+
+
+class Prompt(_Keys):
     """A key line and its input: only the offered keys are returned.
 
     Each key is one character; the keys that type none are KEY_ESC,
@@ -406,8 +504,8 @@ class Prompt:
                 text += (" (space)" if k == "v" and self.space_is_view else "") + (" " + marks[k] if k in marks else "")
                 self.parts.append((frozenset(group), text))
         self.style, self.width, self.wrap_before, self.indent = style, width, wrap_before, indent
-        self.stdin, self.stdout = stdin, stdout
-        self.pending = bytearray()
+        super().__init__(stdin)
+        self.stdout = stdout
         self.discards = discards
         self.write = write
         self.written: Edited | None = None
@@ -440,9 +538,6 @@ class Prompt:
             return sure.read() == "y"
         finally:
             self._out().write("\n")
-
-    def _in(self) -> TextIO:
-        return sys.stdin if self.stdin is None else self.stdin
 
     def _out(self) -> TextIO:
         return sys.stdout if self.stdout is None else self.stdout
@@ -491,77 +586,6 @@ class Prompt:
             TYPED_AHEAD.clear()
             termios.tcflush(self._in().fileno(), termios.TCIFLUSH)
 
-    def _byte(self, wait: float | None, wake: int | None = None) -> bytes | None:
-        """The next byte of input: what a question to the terminal left
-        typed ahead first. None when none came within WAIT seconds (None:
-        no limit); b"" at the end of the input; WOKE when the file
-        descriptor WAKE is readable and no input is, nothing read from it."""
-        if TYPED_AHEAD:
-            byte = bytes(TYPED_AHEAD[:1])
-            del TYPED_AHEAD[:1]
-            return recorded(byte)
-        fd = self._in().fileno()
-        ready = select.select([fd] if wake is None else [fd, wake], [], [], wait)[0]
-        if not ready:
-            return None
-        if fd not in ready:
-            return WOKE
-        return recorded(os.read(fd, 1))
-
-    def _key(self, byte: bytes) -> tuple[str, str] | None:
-        """BYTE from a terminal added to what is pending: the key it
-        completes ('' for none known) and the text it came as; None while it
-        is incomplete. A lone ESC is the Esc key when nothing follows it
-        within ESC_WAIT; a control string is no key (_string)."""
-        if not byte:
-            raise EOFError("terminal input closed")
-        if byte in (b"\x03", b"\x04"):
-            self.pending.clear()
-            if byte == b"\x03":
-                raise KeyboardInterrupt
-            raise EOFError("Ctrl-D")
-        self.pending.extend(byte)
-        if string_opens(self.pending.decode("latin-1")):
-            return self._string()
-        if self.pending[0] == 27:
-            if len(self.pending) == 1:
-                follows = self._byte(ESC_WAIT)
-                if follows:
-                    return self._key(follows)
-                key = KEY_ESC
-            elif self.pending[1] in (ord("["), ord("O")) and (len(self.pending) < 3 or
-                                                               not 0x40 <= self.pending[-1] <= 0x7e):
-                return None
-            else:
-                key = SEQUENCES.get(bytes(self.pending), "")
-        elif bytes(self.pending) in (b"\r", b"\n"):
-            key = KEY_RETURN
-        else:
-            try:
-                key = self.pending.decode("utf-8")
-            except UnicodeDecodeError as e:
-                if e.reason == "unexpected end of data" and len(self.pending) < 4:
-                    return None
-                key = ""
-        said = bytes(self.pending).decode("utf-8", "replace")
-        self.pending.clear()
-        return key, said
-
-    def _string(self) -> None:
-        """The control string pending, read to its end and dropped: a
-        terminal's answer, never a key, no bell. Its rest may take
-        ANSWER_WAIT per byte; one that stops coming (Alt and _ typed) is
-        dropped as far as it came. Ctrl-C inside it still interrupts."""
-        while not string_done(self.pending.decode("latin-1")):
-            follows = self._byte(ANSWER_WAIT)
-            if not follows:
-                break
-            if follows == b"\x03":
-                self.pending.clear()
-                raise KeyboardInterrupt
-            self.pending.extend(follows)
-        self.pending.clear()
-
     def _line(self) -> tuple[str, str]:
         """The next line of input that is no terminal: its first character
         as the key -- an empty line KEY_RETURN, ESC KEY_ESC -- and the line.
@@ -591,12 +615,7 @@ class Prompt:
             raise ValueError("wait must not be negative")
         tty = self._in().isatty()
         fd = self._in().fileno() if tty else -1
-        saved = termios.tcgetattr(fd) if tty else None
-        raw = termios.tcgetattr(fd) if tty else []
-        if saved is not None:
-            raw[3] &= ~(termios.ECHO | termios.ICANON | termios.ISIG)
-            raw[6][termios.VMIN], raw[6][termios.VTIME] = 1, 0
-            termios.tcsetattr(fd, termios.TCSANOW, raw)
+        saved, raw = key_mode(fd) if tty else (None, [])
         self.written = None
         try:
             if draw:
