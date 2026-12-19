@@ -1,7 +1,7 @@
 # my-term
 
 One Python module, `my_term.py`, for **terminal detection**, **images pasted or shown**, **interactive key
-prompts**, **the window's width**, **a busy line**, **rich text** and **a free-text editor** -- for iTerm2 on macOS and Secure ShellFish on iOS and
+prompts**, **a one-line editor**, **the window's width**, **a busy line**, **rich text** and **a free-text editor** -- for iTerm2 on macOS and Secure ShellFish on iOS and
 iPadOS, directly or inside tmux, over ssh or not. A tool asks it by capability and never looks at a terminal
 itself, so a new terminal changes this file alone.
 
@@ -18,6 +18,7 @@ my_term: what a tool can call (demo: python3 my_term.py <demo>)
   Terminal.draws()       whether an image is drawn here                                    kind
   cell_size()            a cell's height and width in pixels
   Prompt(keys, labels)   one key, no Enter: house labels, groups, marks, w writes, ⎋ back
+  line(prompt, value)    one line edited in place: Tab completes from choices, ⎋
   widen(term, cols)      the window made at least COLS wide                                widen 120
   Busy(text)             a scanner beside slow work, then its result and time              busy 3
   Frame()                a full-screen view: alternate screen, clear(), left on exit
@@ -57,6 +58,10 @@ prompt = my_term.Prompt(("y", "n"), write=my_term.Write("your answer to #7", kee
 if prompt.read() == "w":         # [y]es [n]o [w]rite: ; w opened the editor
     send(prompt.written.text, prompt.written.images)
 
+name, how = my_term.line("file name: ", "scan.pdf", folders)   # Tab completes from folders
+if how == "enter":               # "esc": backed out; "eof": Ctrl-D, the value given back
+    rename(path, name)
+
 if not my_term.widen(term, 100):
     sys.exit("needs a window 100 columns wide")   # the caller's own words
 
@@ -92,7 +97,7 @@ if got is not None:              # None: thrown away (ZQ or :q!, or the editor e
   as they are at each call, unless given -- so the line lands in order with the tool's own `print()`s, and a
   stream a test puts in their place (`io.StringIO`) is read and written like any; `stdout=sys.stderr` draws on
   stderr. A key is one character; the keys that type none are `KEY_ESC` ⎋, `KEY_RETURN` ↩,
-  `KEY_PGUP` ⇞, `KEY_PGDN` ⇟, `KEY_HOME` ↖, `KEY_END` ↘ and the arrows ↑ ↓ → ← -- the Mac's signs for them,
+  `KEY_PGUP` ⇞, `KEY_PGDN` ⇟, `KEY_HOME` ↖, `KEY_END` ↘, `KEY_DELETE` ⌦ and the arrows ↑ ↓ → ← -- the Mac's signs for them,
   drawn so (`[⎋] back`). The shared labels are `y` yes, `n` no, `o` ok, `w` write, `?` unclear, `s` skip,
   `@` later or agent, `u` undo, `e` edit, `v` view, `c` cycle, `q` quit, `Q` cancel, `A` apply and ⎋ back.
   `q` quits applying what is pending, `Q` cancels: quits with nothing of it applied; `C` is no key.
@@ -134,6 +139,19 @@ if got is not None:              # None: thrown away (ZQ or :q!, or the editor e
   style around the line kept. `style="2"` dims the line. A line wider than the terminal -- or
   `width=<columns>` -- is broken between keys, before `wrap_before="@"` first; `indent=<columns>` starts every
   row after the first that far in (a column beside a page).
+- **`line(prompt, value="", choices=(), stdin=None, stdout=None, *, width=None, indent=0, idle=None)` -> `(text,
+  how)`**, `how` `enter`, `esc` or `eof`: one line edited in place after PROMPT, VALUE to start from. A character
+  inserts at the cursor; Backspace, Delete, ← → Home End (Ctrl-B F A E) move and delete, Ctrl-U and Ctrl-K delete
+  to the start and the end. Tab completes from `choices` as a shell does -- as far as the matching ones agree --
+  and a second Tab where nothing more is common lists them, 20 at most, then `... N more`; `choices` are whole
+  lines, or a function making them from the text before the cursor (`common_start(words)` is the part they
+  share). Enter ends it; Esc alone gives `esc` and the line as it stands; Ctrl-D or the input's end `eof` and
+  VALUE back; Ctrl-C raises `KeyboardInterrupt`. A line wider than `width` (the terminal's, unless given) goes on
+  in rows `indent` columns in; line() breaks them itself, so it draws on any writer (`stdout`: a `Writes`, a
+  column beside a page). `idle(fd)`, while a key is awaited, gets the input's descriptor and returns once input is
+  there: the caller's own drawing meanwhile. What was typed ahead is the line's first keys (TCSANOW, never
+  TCSAFLUSH); the terminal mode is restored on every return. Input that is no terminal: its next line is the
+  answer, an empty one VALUE, one starting with ESC `esc`, the input's end `eof`.
 - **`widen(term, cols)` -> `bool`**: the window made at least `cols` columns wide when it is narrower, and left so;
   `True` when it now is. It asks with xterm's window operation `CSI 8 ; ; <cols> t` (rows kept), inside tmux
   through passthrough, the window widened by what the pane lacks, and watches the size for up to 1 s. A terminal

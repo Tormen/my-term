@@ -2,9 +2,9 @@
 """my_term -- the one module that knows the terminal.
 
 Which terminal it is, an image pasted into it, an image shown in it, a
-key prompt, the window's width, a busy line, rich text, free text edited: for iTerm2 (macOS) and Secure
+key prompt, one line edited, the window's width, a busy line, rich text, free text edited: for iTerm2 (macOS) and Secure
 ShellFish (iOS, iPadOS), directly or inside tmux, over ssh or not. A tool
-asks it by capability -- detect(), image_from(), show(), Prompt, widen(),
+asks it by capability -- detect(), image_from(), show(), Prompt, line(), widen(),
 Busy, render(), edit() -- and never
 looks at a terminal itself, so a new terminal changes this file alone.
 
@@ -37,7 +37,7 @@ import time
 import unicodedata
 import urllib.parse
 from dataclasses import dataclass
-from typing import Any, Callable, Final, Literal, Mapping, Sequence, TextIO
+from typing import Any, Callable, Final, Literal, Mapping, Protocol, Sequence, TextIO, Union
 
 VERSION: Final = "1.13"
 NAME: Final = "my_term"
@@ -262,6 +262,7 @@ KEY_PGUP: Final = "⇞"
 KEY_PGDN: Final = "⇟"
 KEY_HOME: Final = "↖"
 KEY_END: Final = "↘"
+KEY_DELETE: Final = "⌦"                # the forward-delete key, ESC [ 3 ~
 KEY_LABELS: Final[Mapping[str, str]] = {
     "y": "yes", "n": "no", "o": "ok", "w": "write", "?": "unclear",
     "s": "skip", "@": "later or agent", "u": "undo", "e": "edit",
@@ -278,6 +279,7 @@ SEQUENCES: Final[Mapping[bytes, str]] = {
     b"\x1b[5~": KEY_PGUP, b"\x1b[6~": KEY_PGDN,
     b"\x1b[H": KEY_HOME, b"\x1bOH": KEY_HOME, b"\x1b[1~": KEY_HOME, b"\x1b[7~": KEY_HOME,
     b"\x1b[F": KEY_END, b"\x1bOF": KEY_END, b"\x1b[4~": KEY_END, b"\x1b[8~": KEY_END,
+    b"\x1b[3~": KEY_DELETE,
 }
 
 
@@ -419,7 +421,7 @@ class Prompt(_Keys):
     """A key line and its input: only the offered keys are returned.
 
     Each key is one character; the keys that type none are KEY_ESC,
-    KEY_RETURN, KEY_PGUP, KEY_PGDN, KEY_HOME, KEY_END and the arrows
+    KEY_RETURN, KEY_PGUP, KEY_PGDN, KEY_HOME, KEY_END, KEY_DELETE and the arrows
     ↑ ↓ → ←. LABELS names every key KEY_LABELS does not; keys given the
     same label are drawn as one group, '[1-3] as similar'. A SUBMENU -- a
     prompt entered from another -- offers its keys and KEY_ESC (back) and
@@ -668,6 +670,198 @@ class Prompt(_Keys):
         finally:
             if saved is not None:
                 termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+
+
+# -------------------------------------------------------------------------
+# one line edited
+# -------------------------------------------------------------------------
+
+Choices = Union[Sequence[str], Callable[[str], Sequence[str]]]   # Tab's: whole lines, or made from the text before the cursor
+LineEnd = Literal["enter", "eof", "esc"]
+LINE_LIST: Final = 20                   # Tab-Tab lists this many choices, then '... N more'
+
+
+class Writes(Protocol):
+    """What line() draws on: a text stream, or a writer in front of one (a column beside a page)."""
+
+    def write(self, s: str, /) -> int: ...
+
+    def flush(self) -> None: ...
+
+
+def common_start(words: Sequence[str]) -> str:
+    """The longest start all WORDS share, "" for none: Tab's completion.
+    (os.path.commonprefix did it; Python 3.15 deprecates it, and its warning
+    would land on the screen at every Tab.)"""
+    if not words:
+        return ""
+    lo, hi = min(words), max(words)             # the two that differ first, in sort order
+    n = 0
+    while n < len(lo) and lo[n] == hi[n]:
+        n += 1
+    return lo[:n]
+
+
+def line(prompt: str, value: str = "", choices: Choices = (), stdin: TextIO | None = None,
+         stdout: Writes | None = None, *, width: int | None = None, indent: int = 0,
+         idle: Callable[[int], None] | None = None) -> tuple[str, LineEnd]:
+    """PROMPT and VALUE, the line edited in place: (the line, how it ended).
+
+    A character inserts at the cursor; Backspace, Delete; ← → Home End
+    (Ctrl-B F A E) move; Ctrl-U and Ctrl-K delete to the start and the end;
+    Tab completes from CHOICES as a shell does -- as far as the matching
+    ones agree (one match: it) -- and a second Tab where nothing more is
+    common lists them, LINE_LIST at most. CHOICES are the whole lines, or a
+    function making them from the text before the cursor. Enter ends it as
+    'enter'; Esc alone as 'esc', the line as it stands; Ctrl-D or the input's
+    end as 'eof', VALUE given back. Ctrl-C raises KeyboardInterrupt.
+
+    A line wider than WIDTH (the terminal's, unless given) goes on in rows
+    INDENT columns in. IDLE(fd), while a key is awaited, gets the input's
+    file descriptor and returns once input is there: a caller's own drawing
+    meanwhile. What was typed ahead is the line's first keys: the terminal
+    is set with TCSANOW, never TCSAFLUSH, and put back on every return or
+    exception. It reads STDIN and draws on STDOUT -- sys.stdin and
+    sys.stdout as they are at the call, unless given. Input that is no
+    terminal: its next line is the answer, an empty one VALUE; a line that
+    starts with ESC is 'esc', the input's end 'eof', VALUE given back."""
+    if not prompt.isprintable():
+        raise ValueError("prompt must be printable")
+    if indent < 0:
+        raise ValueError("indent must not be negative")
+    if width is not None and width <= indent:
+        raise ValueError("width must be more than indent")
+    source = sys.stdin if stdin is None else stdin
+    out = sys.stdout if stdout is None else stdout
+    if source.isatty():
+        return _Line(prompt, value, choices, source, out, width, indent, idle).run()
+    out.write(prompt + value)
+    out.flush()
+    got = source.readline()
+    out.write("\n")
+    out.flush()
+    answer = got.rstrip("\n").rstrip("\r")
+    if not got:
+        return value, "eof"
+    if answer.startswith("\x1b"):
+        return value, "esc"
+    return answer or value, "enter"
+
+
+class _Line(_Keys):
+    """line() on a terminal: the text, the cursor in it, and the cursor's
+    row in what was drawn -- the rows redrawn in place from the first."""
+
+    def __init__(self, prompt: str, value: str, choices: Choices, stdin: TextIO, out: Writes,
+                 width: int | None, indent: int, idle: Callable[[int], None] | None) -> None:
+        super().__init__(stdin)
+        self.prompt, self.value, self.choices, self.out, self.indent, self.idle = \
+            prompt, value, choices, out, indent, idle
+        self.fd = stdin.fileno()
+        if width is None:
+            try:
+                width = os.get_terminal_size(self.fd).columns or 80     # 0: a size nobody set
+            except OSError:
+                width = 80
+            width = max(width, indent + 1)
+        self.width = width
+        self.text, self.pos = list(value), len(value)
+        self.at = 0                 # the row drawn the cursor is on, from the first
+
+    def run(self) -> tuple[str, LineEnd]:
+        saved, _ = key_mode(self.fd)
+        how: LineEnd = "enter"
+        try:
+            self.draw()
+            tabbed = False          # the key before was Tab: a second one lists the choices
+            while True:
+                if self.idle is not None and not TYPED_AHEAD and not self.pending:
+                    self.idle(self.fd)
+                try:
+                    got = self._key(self._byte(None) or b"")
+                except EOFError:    # Ctrl-D, the input's end
+                    self.text, how = list(self.value), "eof"
+                    break
+                if got is None:
+                    continue
+                key, said = got
+                if key == KEY_RETURN:
+                    break
+                if key == KEY_ESC:
+                    how = "esc"
+                    break
+                twice, tabbed = tabbed and key == "\t", key == "\t"
+                self._edit(key, said, twice)
+                self.draw()
+            self.pos = len(self.text)
+            self.draw(final=True)
+        except KeyboardInterrupt:
+            self.draw(final=True)   # the line as it stands: what follows starts on a line of its own
+            raise
+        finally:
+            termios.tcsetattr(self.fd, termios.TCSADRAIN, saved)
+        return "".join(self.text), how
+
+    def _edit(self, key: str, said: str, twice: bool) -> None:
+        """KEY, which came as SAID, done to the text; TWICE: a Tab after a Tab."""
+        text, pos = self.text, self.pos
+        if key == "\t":
+            self._tab(twice)
+        elif key in ("\x7f", "\x08"):
+            if pos:
+                del text[pos - 1]
+                self.pos -= 1
+        elif key == KEY_DELETE:
+            del text[pos:pos + 1]
+        elif key in ("←", "\x02"):
+            self.pos = max(pos - 1, 0)
+        elif key in ("→", "\x06"):
+            self.pos = min(pos + 1, len(text))
+        elif key in (KEY_HOME, "\x01"):
+            self.pos = 0
+        elif key in (KEY_END, "\x05"):
+            self.pos = len(text)
+        elif key == "\x15":
+            del text[:pos]
+            self.pos = 0
+        elif key == "\x0b":
+            del text[pos:]
+        elif key == said and len(key) == 1 and key.isprintable():     # typed, not a key's sign (⇞ for PgUp)
+            text.insert(pos, key)
+            self.pos += 1
+
+    def _tab(self, twice: bool) -> None:
+        before = "".join(self.text[:self.pos])
+        offered = self.choices(before) if callable(self.choices) else self.choices
+        found = [c for c in offered if c.startswith(before)]
+        common = common_start(found) if found else before
+        if len(common) > len(before):
+            self.text[:self.pos] = list(common)
+            self.pos = len(common)
+        elif len(found) > 1 and twice:      # Tab-Tab, nothing more in common: the list, then the line again
+            self.draw(final=True)
+            more = len(found) - LINE_LIST
+            self.out.write("".join(f"  {c}\n" for c in found[:LINE_LIST]) + (f"  ... {more} more\n" if more > 0 else ""))
+        else:
+            self.out.write("\a")
+
+    def draw(self, final: bool = False) -> None:
+        """The rows redrawn from the first, the cursor put where it edits;
+        FINAL: the line without the cursor's cell, then a newline."""
+        shown = self.prompt + "".join(self.text) + ("" if final else " ")     # " ": the cell the cursor has at the end
+        spans = _spans(shown, self.width, self.indent)
+        s = (f"\x1b[{self.at}A" if self.at else "") + "\r\x1b[J" \
+            + ("\n" + " " * self.indent).join(shown[a:b] for a, b in spans)
+        if final:
+            s, self.at = s + "\n", 0
+        else:
+            c = len(self.prompt) + self.pos
+            self.at = next(r for r, (a, b) in enumerate(spans) if a <= c < b)
+            col = (self.indent if self.at else 0) + cells(shown[spans[self.at][0]:c])
+            up = len(spans) - 1 - self.at
+            s += (f"\x1b[{up}A" if up else "") + "\r" + (f"\x1b[{col}C" if col else "")
+        self.out.write(s)
+        self.out.flush()
 
 
 # -------------------------------------------------------------------------
@@ -1056,7 +1250,6 @@ class Frame:
 # free text: the editor
 # -------------------------------------------------------------------------
 
-KEY_DELETE: Final = "⌦"                # the forward-delete key, ESC [ 3 ~
 EDIT_SAVE: Final = "\x13"               # Ctrl+S: a key here, flow control (IXON) being off
 PASTE_ON: Final = "\x1b[?2004h"         # bracketed paste: a paste comes between PASTE_START and PASTE_END
 PASTE_OFF: Final = "\x1b[?2004l"
@@ -1069,8 +1262,7 @@ def osc7(folder: str) -> str:
     return f"\x1b]7;file://{socket.gethostname()}{urllib.parse.quote(os.path.abspath(folder))}\x1b\\"
 PASTE_START: Final = "\x1b[200~"
 PASTE_END: Final = "\x1b[201~"
-EDIT_SEQUENCES: Final[Mapping[str, str]] = {**{k.decode("ascii"): v for k, v in SEQUENCES.items()},
-                                           "\x1b[3~": KEY_DELETE}
+EDIT_SEQUENCES: Final[Mapping[str, str]] = {k.decode("ascii"): v for k, v in SEQUENCES.items()}
 IMAGE_MARK: Final = re.compile(r"\[image ([0-9]+)\]")
 IMAGE_MARK_BEFORE: Final = re.compile(r"\[image [0-9]+\]$")
 EDIT_TAB: Final = "    "                 # Tab types four spaces: a tab's width is the terminal's to choose
@@ -1217,16 +1409,16 @@ def _escape_done(seq: str) -> bool:
     return seq[1] == "O" or "\x40" <= seq[-1] <= "\x7e"
 
 
-def _spans(line: str, width: int) -> list[tuple[int, int]]:
-    """LINE's rows in a window WIDTH cells wide: each row's first character
-    and the one after its last."""
+def _spans(line: str, width: int, indent: int = 0) -> list[tuple[int, int]]:
+    """LINE's rows in a window WIDTH cells wide, every row after the first
+    INDENT cells in: each row's first character and the one after its last."""
     spans: list[tuple[int, int]] = []
-    start, used = 0, 0
+    start, used, room = 0, 0, width
     for i, ch in enumerate(line):
         w = cells(line[i - 1:i + 1]) - cells(line[i - 1]) if i > start else cells(ch)
-        if used + w > width and i > start:
+        if used + w > room and i > start:
             spans.append((start, i))
-            start, used = i, cells(ch)
+            start, used, room = i, cells(ch), width - indent
             continue
         used += w
     spans.append((start, len(line)))
@@ -1944,6 +2136,7 @@ CATALOGUE: Final[Sequence[tuple[str, str, str]]] = (     # what a tool can call:
     ("Terminal.draws()", "whether an image is drawn here", "kind"),
     ("cell_size()", "a cell's height and width in pixels", ""),
     ("Prompt(keys, labels)", "one key, no Enter: house labels, groups, marks, w writes, ⎋ back", ""),
+    ("line(prompt, value)", "one line edited in place: Tab completes from choices, ⎋", ""),
     ("widen(term, cols)", "the window made at least COLS wide", "widen 120"),
     ("Busy(text)", "a scanner beside slow work, then its result and time", "busy 3"),
     ("Frame()", "a full-screen view: alternate screen, clear(), left on exit", ""),
@@ -2377,7 +2570,7 @@ def t_prompt_controls(t: T) -> None:
         write = Prompt(("w",), None, *fake.streams())
         os.write(fake.master, b"whello\n")
         selected = write.read(wait=1)
-        text_after_key = os.read(fake.slave, 6)
+        text_after_key = read_within(fake.slave, 6)
     finally:
         termios.tcsetattr(fake.slave, termios.TCSANOW, saved)
         fake.close()
@@ -2422,6 +2615,13 @@ def raw_pty() -> tuple[FakeTerminal, list[int | list[int | bytes]]]:
     raw[3] &= ~(termios.ECHO | termios.ICANON | termios.ISIG)
     termios.tcsetattr(fake.slave, termios.TCSANOW, raw)
     return fake, saved
+
+
+def read_within(fd: int, n: int, wait: float = 1.0) -> bytes:
+    """Up to N bytes of FD, b"" when none came within WAIT seconds: a
+    test's read of a pty fails on input that never comes, never waits for
+    it. A read in a worker thread is bounded by its join and a Ctrl-C."""
+    return os.read(fd, n) if select.select([fd], [], [], wait)[0] else b""
 
 
 def t_prompt_keys(t: T) -> None:
@@ -2752,7 +2952,7 @@ def t_wake(t: T) -> None:
         took = time.monotonic() - start
         writer.join()
         t.check("wake: written while the read waits, WOKE at once", got == WOKE and took < 1, repr((got, took)))
-        t.check("wake: its bytes left for the caller", os.read(wake_r, 100) == b"drawn")
+        t.check("wake: its bytes left for the caller", read_within(wake_r, 100) == b"drawn")
         os.write(wake_w, b"x")
         os.write(w, b"y")
         t.check("wake: a key typed wins over a wake", byte(0, wake_r) == b"y")
@@ -2781,7 +2981,7 @@ def t_prompt_wake(t: T) -> None:
         os.write(fake.master, b"y")
         key = p.read(wait=2, draw=False, wake=wake_r)
         t.check("read(wake=): a key typed wins over the unread wake", key == "y", repr(key))
-        t.check("read(wake=): the wake's bytes left for the caller", os.read(wake_r, 100) == b"drawn")
+        t.check("read(wake=): the wake's bytes left for the caller", read_within(wake_r, 100) == b"drawn")
     finally:
         TYPED_AHEAD.clear()
         os.close(wake_r)
@@ -3797,10 +3997,176 @@ def t_shipped_alone(t: T) -> None:
                 r.stdout + r.stderr)
 
 
+def line_on_pty(t: T, value: str, feed: Sequence[bytes], choices: Choices = (), columns: int = 20,
+                indent: int = 0, ahead: bytes = b"",
+                idle: Callable[[int], None] | None = None) -> tuple[tuple[str, LineEnd] | BaseException, str]:
+    """line('name: ', VALUE) on a fake terminal COLUMNS wide, AHEAD typed before it starts and FEED a part
+    at a time after it, 80 ms apart: what it gave back -- or raised -- and all it wrote, END after it."""
+    fake, saved = raw_pty()
+    fcntl.ioctl(fake.slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, columns, 0, 0))
+    before = termios.tcgetattr(fake.slave)
+    stdin, stdout = fake.streams()
+    os.write(fake.master, ahead)
+    got: list[tuple[str, LineEnd] | BaseException] = []
+
+    def run() -> None:
+        try:
+            got.append(line("name: ", value, choices, stdin, stdout, indent=indent, idle=idle))
+        except (Exception, KeyboardInterrupt) as e:     # noqa: BLE001 -- the test reads what it raised
+            got.append(e)
+        stdout.write("END")
+        stdout.flush()
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    for part in feed:
+        time.sleep(0.08)
+        os.write(fake.master, part)
+    worker.join(5)
+    stuck = worker.is_alive()
+    if stuck:       # Ctrl-C ends it, so the run fails on what it gave back instead of hanging
+        os.write(fake.master, b"\x03")
+        worker.join(5)
+    mode = termios.tcgetattr(fake.slave)
+    termios.tcsetattr(fake.slave, termios.TCSANOW, saved)
+    seen = fake.close().decode("utf-8", "replace")
+    t.check("line: the terminal's mode put back", mode == before, repr(mode))
+    return (TimeoutError("line() still waits") if stuck or not got else got[0]), seen
+
+
+def t_line_keys(t: T) -> None:
+    # the cases of my-docs' t_edit_tty, where line() comes from (its edit_keys)
+    for keys, ahead, want, title in (
+            ([b"\x7fX\r"], b"", ("abc.pdX", "enter"), "Backspace, then a letter"),
+            ([b"\r"], b"", ("abc.pdf", "enter"), "Enter alone keeps VALUE"),
+            ([b"\r"], b"Z", ("abc.pdfZ", "enter"), "a key typed ahead is the line's start, never flushed"),
+            ([b"ab\x04"], b"", ("abc.pdf", "eof"), "Ctrl-D: eof, VALUE given back"),
+            ([b"ab", b"\x1b"], b"", ("abc.pdfab", "esc"), "Esc alone: esc, the line as it stands"),
+            ([b"\x1b[D" * 4 + b"_\r"], b"", ("abc_.pdf", "enter"), "four Lefts, then a letter inserted there"),
+            ([b"\x02\x02\x06_\r"], b"", ("abc.pd_f", "enter"), "Ctrl-B, Ctrl-F"),
+            ([b"\x01\x1b[3~\r"], b"", ("bc.pdf", "enter"), "Home by Ctrl-A, then Delete"),
+            ([b"\x1b[H\x1b[C\x0b\r"], b"", ("a", "enter"), "Home, Right, Ctrl-K"),
+            ([b"\x1b[D\x1b[D\x15\r"], b"", ("df", "enter"), "Ctrl-U deletes to the start"),
+            ([b"\x1b[5~\x1b[A\x1b[B\r"], b"", ("abc.pdf", "enter"), "PgUp and the arrows up and down type nothing")):
+        got, _ = line_on_pty(t, "abc.pdf", keys, ahead=ahead)
+        t.check(f"line: {title}", got == want, repr(got))
+    got, seen = line_on_pty(t, "abc.pdf", [b"\x03"])
+    t.check("line: Ctrl-C raises KeyboardInterrupt, the line ended first",
+            isinstance(got, KeyboardInterrupt) and Screen(24, 20).feed(seen).lines()[:2] == ["name: abc.pdf", "END"],
+            repr((got, seen)))
+
+
+def t_line_tab(t: T) -> None:
+    folders = ["bills_invoices", "bank/one.example", "bank/two.example"]
+    for value, keys, want, title in (
+            ("bi", b"\t\r", "bills_invoices", "one match: it"),
+            ("ba", b"\t\r", "bank/", "as far as the matches agree"),
+            ("x", b"\t\r", "x", "no match: the line as it was")):
+        got, _ = line_on_pty(t, value, [keys], folders, columns=80)
+        t.check(f"line: Tab, {title}", got == (want, "enter"), repr(got))
+    _, once = line_on_pty(t, "bank/", [b"\t\r"], folders, columns=80)
+    _, twice = line_on_pty(t, "bank/", [b"\t\t\r"], folders, columns=80)
+    t.check("line: one Tab with nothing more in common rings, lists nothing",
+            "\a" in once and "two.example" not in once, repr(once))
+    screen = Screen(24, 80).feed(twice).lines()
+    t.check("line: Tab-Tab lists the matches, then the line again below them",
+            screen[:5] == ["name: bank/", "  bank/one.example", "  bank/two.example",
+                           "name: bank/", "END"], repr(screen[:6]))
+    got, seen = line_on_pty(t, "statement_0001_20260702.pdf", [b"\x15\t\t\r"],
+                            ["statement_0001_A.pdf", "statement_0001_B.pdf"], columns=80)
+    t.check("line: Ctrl-U, then Tab completes from nothing, Tab-Tab lists",
+            got == ("statement_0001_", "enter") and "  statement_0001_A.pdf" in seen and "..." not in seen,
+            repr((got, seen)))
+    _, many = line_on_pty(t, "c", [b"\t\t\r"], [f"c{i:02}" for i in range(25)], columns=80)
+    screen = Screen(30, 80).feed(many).lines()
+    t.check("line: Tab-Tab lists 20, then '... 5 more'",
+            "  c19" in screen and "  c20" not in screen and "  ... 5 more" in screen, repr(screen))
+
+    def words(before: str) -> list[str]:
+        return [before.rsplit(" ", 1)[0] + " " + w for w in ("two", "one")] if " " in before else ["bank "]
+    got, _ = line_on_pty(t, "", [b"\t", b"t\t\r"], words, columns=80)
+    t.check("line: CHOICES a function of the text before the cursor", got == ("bank two", "enter"), repr(got))
+
+
+def t_line_rows(t: T) -> None:
+    long = "abcdefghijklmnopqrstuvwxyz0123"
+    got, seen = line_on_pty(t, long, [b"\x01X\x05\x7f\r"], indent=2)
+    screen = Screen(24, 20).feed(seen).lines()
+    t.check("line: Home and End across rows, at 20 columns", got == ("X" + long[:-1], "enter"), repr(got))
+    t.check("line: the rows after the first INDENT in, each drawn once, what follows below them",
+            screen[:3] == ["name: Xabcdefghijklm", "  nopqrstuvwxyz012", "END"], repr(screen[:4]))
+    got, seen = line_on_pty(t, "x" * 14, [b"\r"])
+    screen = Screen(24, 20).feed(seen).lines()
+    t.check("line: a line that fills its row exactly -- what follows on the next row, none left empty",
+            screen[:2] == ["name: " + "x" * 14, "END"], repr(screen[:3]))
+    calls: list[int] = []
+
+    def idle(fd: int) -> None:
+        calls.append(fd)
+        select.select([fd], [], [])
+    got, _ = line_on_pty(t, "abc", [b"d", b"\r"], idle=idle)
+    t.check("line: IDLE called with the input's descriptor while each key is awaited",
+            got == ("abcd", "enter") and len(calls) >= 2 and len(set(calls)) == 1, repr((got, calls)))
+
+
+def t_line_pipe(t: T) -> None:
+    out = io.StringIO()
+    got = [line("name: ", "abc", stdin=io.StringIO(text), stdout=out)
+           for text in ("\n", "new.pdf\n", "\x1b\n", "", "last")]
+    t.check("line: input that is no terminal -- an empty line VALUE, a line the answer, ESC esc, the end eof",
+            got == [("abc", "enter"), ("new.pdf", "enter"), ("abc", "esc"), ("abc", "eof"), ("last", "enter")],
+            repr(got))
+    t.check("line: the prompt and VALUE written for each", out.getvalue() == "name: abc\n" * 5, repr(out.getvalue()))
+    calls: tuple[tuple[Callable[[], object], str], ...] = (
+        (lambda: line("a\nb", stdin=io.StringIO("\n"), stdout=io.StringIO()), "a prompt not printable"),
+        (lambda: line("p: ", stdin=io.StringIO("\n"), stdout=io.StringIO(), indent=-1), "a negative indent"),
+        (lambda: line("p: ", stdin=io.StringIO("\n"), stdout=io.StringIO(), width=2, indent=2),
+         "a width no more than the indent"))
+    for call, title in calls:
+        try:
+            call()
+            refused = False
+        except ValueError:
+            refused = True
+        t.check(f"line: {title} refused", refused)
+
+
+def t_line_spans(t: T) -> None:
+    text = "a" * 40
+    spans = _spans(text, 10, 2)
+    at = {i: (r, (2 if r else 0) + i - a) for r, (a, b) in enumerate(spans) for i in range(a, b)}
+    want = {x: (0, x) if x < 10 else (1 + (x - 10) // 8, 2 + (x - 10) % 8) for x in range(40)}
+    t.check("line: rows after the first 2 in at 10 columns, 8 wide -- as a column beside a page wraps",
+            at == want, repr(spans))
+    t.check("line: no indent, the rows as the editor has them", _spans(text, 10) == [(0, 10), (10, 20), (20, 30),
+                                                                                     (30, 40)], repr(_spans(text, 10)))
+    t.check("line: a wide character that does not fit goes to the next row",
+            _spans("ab" + "漢" * 5, 5, 1) == [(0, 3), (3, 5), (5, 7)], repr(_spans("ab" + "漢" * 5, 5, 1)))
+
+
+def t_line_common_start(t: T) -> None:
+    for words, want in ((["bank/a", "bank/b"], "bank/"), (["x"], "x"), ([], ""), (["ab", "abc", "b"], ""),
+                        (["Bä", "Bäz"], "Bä")):
+        t.check(f"line: common_start({words!r}) is {want!r}", common_start(words) == want, repr(common_start(words)))
+    with open(os.path.realpath(__file__), encoding="utf-8") as fh:
+        source = fh.read()
+    t.check("line: no os.path.commonprefix (deprecated in 3.15: its warning would land on the screen)",
+            "os.path." + "commonprefix(" not in source)
+
+
 def t_guard(t: T) -> None:
     defined = {n for n in globals() if n.startswith("t_")}
     listed = {f.__name__ for _, f in TESTS}
     t.check("every test function is in the run list, and only those", defined == listed, repr(defined ^ listed))
+
+
+def t_guard_reads(t: T) -> None:
+    # the real case: with key_mode's TCSAFLUSH, t_prompt_controls' bare os.read of the pty waited for keys the flush
+    # had thrown away -- the gate printed nothing more for 30 minutes
+    import inspect      # here only: import my_term pays nothing for it
+    bare = "os." + "read("
+    reading = sorted(n for n, f in globals().items() if callable(f) and getattr(f, "__module__", "") == __name__
+                     and n.startswith("t_") and bare in inspect.getsource(f))
+    t.check("no test reads a file descriptor but through read_within, with its deadline", not reading, repr(reading))
 
 
 TESTS: Final[Sequence[tuple[str, Callable[[T], None]]]] = (
@@ -3875,7 +4241,14 @@ TESTS: Final[Sequence[tuple[str, Callable[[T], None]]]] = (
     ("record: input recorded, a fixture without the image", t_record),
     ("replay: each recorded session in replay/ gives what it gave", t_replay),
     ("shipped alone: tests of the files beside my_term.py say they could not see them", t_shipped_alone),
+    ("line: keys, typed ahead, Ctrl-D, Esc, Ctrl-C", t_line_keys),
+    ("line: Tab completes, Tab-Tab lists", t_line_tab),
+    ("line: rows wrapped INDENT in, idle", t_line_rows),
+    ("line: input that is no terminal, refused arguments", t_line_pipe),
+    ("line: _spans with an indent", t_line_spans),
+    ("line: common_start", t_line_common_start),
     ("the suite: every test function is in the run list", t_guard),   # 'the suite:' -- run in every gated run
+    ("the suite: every read of a test has a deadline", t_guard_reads),
 )
 
 
