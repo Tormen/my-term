@@ -38,7 +38,7 @@ import time
 import unicodedata
 import urllib.parse
 from dataclasses import dataclass
-from typing import Any, Callable, Final, Literal, Mapping, Protocol, Sequence, TextIO, Union
+from typing import Any, Callable, Final, Iterator, Literal, Mapping, Protocol, Sequence, TextIO, Union
 
 VERSION: Final = "1.13"
 NAME: Final = "my_term"
@@ -348,16 +348,33 @@ def cells(text: str) -> int:
     none, an escape code none; a one-cell character followed by U+FE0F
     (drawn as an emoji: ⚠️) as many as detect() measured on this terminal,
     two until it has (iTerm2 draws two, ShellFish 2026.36 fewer)."""
-    total, last = 0, 0
-    for ch in ESCAPE.sub("", text):
+    total = 0
+    for total in _prefix_cells(text):
+        pass
+    return total
+
+
+def _prefix_cells(text: str) -> Iterator[int]:
+    """cells(text[:k]) for k = 1 .. len(text), in one pass: what cut() asks
+    of every start of TEXT. An escape code cut short is no escape code: its
+    characters count a cell each until its last one, which makes it none."""
+    ends = {m.start(): m.end() for m in ESCAPE.finditer(text)}
+    total, last, start, end = 0, 0, 0, 0
+    for k, ch in enumerate(text):
+        if k in ends:
+            start, end = k, ends[k]
+        if k < end:
+            yield total if k + 1 == end else total + k + 1 - start
+            continue
         if ch == EMOJI_STYLE:
             if last == 1:
                 total, last = total + EMOJI_CELLS[0] - 1, 2
+            yield total
             continue
         last = 0 if unicodedata.combining(ch) or unicodedata.category(ch) in ("Mn", "Me", "Cf") \
             else 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
         total += last
-    return total
+        yield total
 
 
 def keys_text(keys: Sequence[str]) -> str:
@@ -1168,12 +1185,15 @@ def scanner(tick: int, dim: bool = True) -> str:
 
 
 def cut(text: str, room: int) -> str:
-    """TEXT in at most ROOM cells: cut, with … at its end, when longer."""
-    if cells(text) <= room:
+    """TEXT in at most ROOM cells: cut, with … at its end, when longer -- the
+    longest start of it that leaves the … its cell."""
+    keep, total = 0, 0
+    for k, total in enumerate(_prefix_cells(text), 1):
+        if total <= room - 1:
+            keep = k
+    if total <= room:
         return text
-    while text and cells(text) > room - 1:
-        text = text[:-1]
-    return text + "…" if room > 0 else ""
+    return text[:keep] + "…" if room > 0 else ""
 
 
 class Busy:
@@ -3675,6 +3695,58 @@ def t_render_cells(t: T) -> None:
     t.check("render measures painted text by its cells: 7 fit in 7", len(one.lines) == 1, repr(one.lines))
 
 
+def t_cut(t: T) -> None:
+    import random   # here, not at the top: an import every start of my_term would pay
+
+    def loop_cut(text: str, room: int) -> str:   # cut() until 1.13: a character off, measured again -- O(n^2)
+        if cells(text) <= room:
+            return text
+        while text and cells(text) > room - 1:
+            text = text[:-1]
+        return text + "…" if room > 0 else ""
+
+    warn = "⚠" + EMOJI_STYLE
+    pinned = [   # EMOJI_CELLS, text, room, cut() until 1.13
+        (2, "abcdef", 4, "abc…"), (2, "abcdef", 1, "…"), (2, "abcdef", 0, ""), (2, "中文中文", 5, "中文…"),
+        (2, "ab\x1b[1mcd\x1b[0mef", 5, "ab\x1b[1mcd\x1b[0m…"), (2, "ab\x1b[1mcd\x1b[0mef", 3, "ab\x1b[1m…"),
+        (2, "abc\x1b[38;5;2mdef", 4, "abc\x1b[38;5;2m…"), (2, warn + "ab", 3, warn + "…"), (2, warn + "ab", 2, "⚠…"),
+        (2, "e\u0301e\u0301e\u0301x", 3, "e\u0301e\u0301…"), (2, "ab\x1b[", 2, "a…"), (2, "a\x1b[1m", 1, "a\x1b[1m"),
+        (2, "abcd\x1b#6", 3, "ab…"), (1, warn + "ab", 3, warn + "ab"), (1, warn + "ab", 2, warn + "…"),
+        (0, warn + "ab", 2, warn + "ab"),
+    ]
+    alphabet = ["a", "b", " ", "-", "é", "e\u0301", "中", "文", "⚠", EMOJI_STYLE, "✅", "\u200b",
+                "\x1b[1m", "\x1b[0m", "\x1b[38;5;2m", "\x1b#6", "\x1b[", "[", "m", "1", ";", "👍"]
+    rng = random.Random(7)
+    wrong: list[tuple[int, str, int, str]] = []
+    differ: list[tuple[int, str, int, str, str]] = []
+    try:
+        for emoji, text, room, want in pinned:
+            EMOJI_CELLS[0] = emoji
+            if cut(text, room) != want:
+                wrong.append((emoji, text, room, cut(text, room)))
+        for emoji in (2, 1, 0):
+            EMOJI_CELLS[0] = emoji
+            for _ in range(300):
+                text = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 30)))
+                for room in (-1, 0, 1, 2, 3, 5, 8, 13, 30):
+                    if cut(text, room) != loop_cut(text, room):
+                        differ.append((emoji, text, room, cut(text, room), loop_cut(text, room)))
+    finally:
+        EMOJI_CELLS[0] = 2
+    t.check("cut: the cases pinned from the cut until 1.13", not wrong, repr(wrong[:3]))
+    t.check("cut: the same result as the loop on mixed text (wide, combining, U+FE0F, escapes whole and cut short)",
+            not differ, repr(differ[:3]))
+    line = "".join(rng.choice(["word ", "中文 ", warn + " ", "e\u0301 ", "\x1b[33mx\x1b[0m "]) for _ in range(400))[:1000]
+    got, start = "", time.perf_counter()
+    for _ in range(32):
+        got = cut(line, 120)
+    took = time.perf_counter() - start
+    t.check(f"cut: 32 cuts of a 1000-char line in 120 cells under 0.25 s (took {took:.3f} s; the loop took 1.3 s)",
+            took < 0.25)
+    t.check("cut: that line's cut is the loop's, in 120 cells", got == loop_cut(line, 120) and cells(got) <= 120,
+            repr((cells(got), got[-20:])))
+
+
 def t_wrap(t: T) -> None:
     cases = [
         ("- CJ OPEN [dev] one two three", 14, ["- CJ OPEN", "[dev] one two", "three"]),   # no list: no hanging indent
@@ -4352,6 +4424,7 @@ TESTS: Final[Sequence[tuple[str, Callable[[T], None]]]] = (
     ("cli: import my_term loads only what every start needs", t_import_light),
     ("catalogue: no argument, README", t_catalogue),
     ("render: cells, paint, plain", t_render_cells),
+    ("cut: in one pass, the loop's result -- 32 cuts of a 1000-char line in 120 cells under 0.25 s", t_cut),
     ("render: wrapping, lists, boxes, in a pipe", t_render_wrap),
     ("wrap: literal text, never Markdown, every row fits", t_wrap),
     ("render: emphasis and headings on a terminal", t_render_style),
