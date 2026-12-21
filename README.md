@@ -137,7 +137,8 @@ if got is not None:              # None: thrown away (ZQ or :q!, or the editor e
   the one above) and nothing else, so its labels may name house keys: `[c]ountry [y] type [n]ame [⎋] back`.
 - `Prompt(..., mark={"y": "✅ (recommended)"})` adds a mark after the shared label; `quiet="g"` accepts an
   offered key without drawing it; `chosen="y"` draws the letter of the key chosen before green, `[y]es`, a
-  style around the line kept. `style="2"` dims the line. A line wider than the terminal -- or
+  style around the line kept. `style="2"` dims the line; `plain_mark=("y",)` draws y's mark without it, so the
+  words a key records read at full intensity (widths and wrapping unchanged). A line wider than the terminal -- or
   `width=<columns>` -- is broken between keys, before `wrap_before="@"` first; `indent=<columns>` starts every
   row after the first that far in (a column beside a page).
 - **`line(prompt, value="", choices=(), stdin=None, stdout=None, *, width=None, indent=0, idle=None)` -> `(text,

@@ -501,6 +501,8 @@ class Prompt(_Keys):
     pending. Ctrl-C raises KeyboardInterrupt; Ctrl-D and the end of the
     input raise EOFError. CHOSEN, a visible key drawn alone, is the key
     chosen before: its letter inside its brackets is drawn green.
+    PLAIN_MARK, keys with a MARK: their marks are drawn without STYLE (in
+    a dim line, the words a key records read at full intensity).
 
     q quits applying what is pending, Q cancels: quits with nothing of it
     applied. DISCARDS, the number of changes Q would throw away: when it
@@ -523,7 +525,8 @@ class Prompt(_Keys):
                  stdin: TextIO | None = None, stdout: TextIO | None = None, *, mark: Mapping[str, str] | None = None,
                  quiet: Sequence[str] = (), style: str = "", width: int | None = None,
                  wrap_before: str = "", indent: int = 0, submenu: bool = False, chosen: str = "",
-                 discards: Callable[[], int] | None = None, write: Write | None = None) -> None:
+                 discards: Callable[[], int] | None = None, write: Write | None = None,
+                 plain_mark: Sequence[str] = ()) -> None:
         extra = {} if labels is None else dict(labels)
         marks = {} if mark is None else dict(mark)
         if write is not None and "w" in extra:
@@ -551,6 +554,8 @@ class Prompt(_Keys):
             raise ValueError("quiet keys must be offered and marks must name visible keys")
         if any(not text or not text.isprintable() for text in marks.values()):
             raise ValueError("marks must be printable and nonempty")
+        if set(plain_mark) - set(marks):
+            raise ValueError("plain_mark must name keys with a mark")
         if chosen and (chosen not in keys or chosen in quiet):
             raise ValueError("chosen must name a visible key")
         if wrap_before and (wrap_before not in keys or wrap_before in quiet):
@@ -576,7 +581,10 @@ class Prompt(_Keys):
                 self.parts.append((frozenset(group), f"[{keys_text(group)}] {extra[k]}"))
             else:
                 text = self._label(k, extra[k] if k in extra else KEY_LABELS[k], k == chosen)
-                text += (" (space)" if k == "v" and self.space_is_view else "") + (" " + marks[k] if k in marks else "")
+                text += " (space)" if k == "v" and self.space_is_view else ""
+                if k in marks:          # a plain mark: the line's style off around it, on again after it
+                    plain = k in plain_mark and style
+                    text += " " + (f"\x1b[0m{marks[k]}\x1b[{style}m" if plain else marks[k])
                 self.parts.append((frozenset(group), text))
         self.style, self.width, self.wrap_before, self.indent = style, width, wrap_before, indent
         super().__init__(stdin)
@@ -2612,6 +2620,34 @@ def t_prompt_walk(t: T) -> None:
         t.check("invalid prompt option refused", False)
 
 
+def t_prompt_plain_mark(t: T) -> None:
+    # py/my-ai, the user 2026-12-20 on my-ai q's walk: 'Only the text behind the green checkmark should be white as the
+    # text above to clearly show WHAT the ok will use' -- the walk draws style='2', y's mark the words y records
+    def drawn(plain: Sequence[str], style: str = "2", width: int = 80) -> str:
+        out = io.StringIO()
+        Prompt(("y", "w", "@"), stdout=out, style=style, width=width, wrap_before="@", plain_mark=plain,
+               mark={"y": "✅ (relayed by run X: ok, as recommended) -- y confirms it",
+                     "w": "✅ type wwwok (only the word typed releases it)"}).draw()
+        return out.getvalue()
+    dim, shown = drawn(()), drawn(("y",))
+    words = "✅ (relayed by run X: ok, as recommended) -- y confirms it"
+    t.check("y's mark drawn outside the dim, the dim on again after it; w's mark and the rest dim as before",
+            shown == dim.replace(words, f"\x1b[0m{words}\x1b[2m", 1) and shown != dim
+            and shown.startswith("\x1b[2m[y]es ") and shown.endswith("\x1b[0m"), repr((dim, shown)))
+    t.check("cells() unchanged", cells(shown) == cells(dim), repr((cells(dim), cells(shown))))
+    narrow, narrow_dim = drawn(("y", "w"), width=70), drawn((), width=70)
+    t.check("rows broken where they were", narrow.count("\n") == narrow_dim.count("\n") == 2
+            and [cells(r) for r in narrow.split("\n")] == [cells(r) for r in narrow_dim.split("\n")],
+            repr((narrow_dim, narrow)))
+    t.check("no style: a plain mark is drawn as any", drawn(("y",), style="") == drawn((), style=""),
+            repr(drawn(("y",), style="")))
+    try:
+        Prompt(("y", "w"), mark={"y": "✅"}, plain_mark=("w",))
+        t.check("plain_mark on a key with no mark refused", False)
+    except ValueError:
+        pass
+
+
 def t_prompt_chosen(t: T) -> None:
     def drawn(chosen: str) -> str:
         out = io.StringIO()
@@ -4395,6 +4431,7 @@ TESTS: Final[Sequence[tuple[str, Callable[[T], None]]]] = (
     ("prompt: key line and input", t_prompt),
     ("prompt: walk marks quiet keys and layout", t_prompt_walk),
     ("prompt: the key chosen before, its letter green", t_prompt_chosen),
+    ("prompt: plain_mark draws a mark's words outside the line's style", t_prompt_plain_mark),
     ("prompt: alias discard and resize", t_prompt_controls),
     ("prompt: q quits, Q cancels and asks when typed work would be lost, C is no key", t_prompt_quit),
     ("prompt: b back is a shared key, override refused", t_prompt_back),
