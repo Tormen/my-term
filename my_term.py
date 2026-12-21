@@ -318,7 +318,7 @@ KEY_HOME: Final = "↖"
 KEY_END: Final = "↘"
 KEY_DELETE: Final = "⌦"                # the forward-delete key, ESC [ 3 ~
 KEY_LABELS: Final[Mapping[str, str]] = {
-    "y": "yes", "n": "no", "o": "ok", "w": "write", "?": "unclear",
+    "y": "yes", "n": "no", "o": "ok", "w": "write", "b": "back", "?": "unclear",
     "s": "skip", "@": "later or agent", "u": "undo", "e": "edit",
     "v": "view", "c": "cycle", "q": "quit", "Q": "cancel", "A": "apply",
     KEY_ESC: "back",
@@ -536,8 +536,10 @@ class Prompt(_Keys):
             raise ValueError("each key must be one printable character")
         if set(extra) - set(keys):
             raise ValueError("labels may name only offered keys")
-        if not submenu and set(extra) & set(KEY_LABELS):
+        if not submenu and any(extra[k] != KEY_LABELS[k] for k in set(extra) & set(KEY_LABELS)):
             raise ValueError("a house key keeps its shared label outside a submenu")
+        if not submenu:
+            extra = {k: v for k, v in extra.items() if k not in KEY_LABELS}
         if any(not label or not label.isprintable() for label in extra.values()):
             raise ValueError("labels must be printable and nonempty")
         if any(k not in KEY_LABELS and k not in extra for k in keys):
@@ -2840,6 +2842,25 @@ def t_prompt_quit(t: T) -> None:
             out.getvalue(), repr((got, out.getvalue())))
 
 
+def t_prompt_back(t: T) -> None:
+    # b is a shared key ([b]ack, send back): offered with no caller label, a different label refused, an identical
+    # label accepted without grouping it with a caller key
+    out = io.StringIO()
+    Prompt(("o", "w", "b", "?"), stdout=out).draw()
+    t.check("b drawn from the shared table as [b]ack", out.getvalue() == "[o]k [w]rite [b]ack [?] unclear: ",
+            repr(out.getvalue()))
+    out = io.StringIO()
+    Prompt(("b", "B"), {"b": "back", "B": "back"}, stdout=out).draw()
+    t.check("identical label on a house key accepted and stays its own key",
+            out.getvalue() == "[b]ack [B] back: ", repr(out.getvalue()))
+    for keys, labels in ((("b",), {"b": "other"}), (("y",), {"b": "back"})):
+        try:
+            Prompt(keys, labels)
+            t.check("override or unoffered b refused", False, repr((keys, labels)))
+        except ValueError:
+            pass
+
+
 def t_prompt_write(t: T) -> None:
     # the user, 2026-12-08, of my-rollout's step prompt: 'please ensure that we always also have a w[rite] that opens
     # an editor (or my-term editor) please!' -- every prompt that takes words offers w by write=, no code of its own
@@ -4376,6 +4397,7 @@ TESTS: Final[Sequence[tuple[str, Callable[[T], None]]]] = (
     ("prompt: the key chosen before, its letter green", t_prompt_chosen),
     ("prompt: alias discard and resize", t_prompt_controls),
     ("prompt: q quits, Q cancels and asks when typed work would be lost, C is no key", t_prompt_quit),
+    ("prompt: b back is a shared key, override refused", t_prompt_back),
     ("prompt: write= offers w, the editor behind it", t_prompt_write),
     ("prompt: w again opens on the words given before", t_prompt_write_again),
     ("prompt: w in my own editor on a terminal", t_prompt_write_own),

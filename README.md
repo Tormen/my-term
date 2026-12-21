@@ -99,7 +99,7 @@ if got is not None:              # None: thrown away (ZQ or :q!, or the editor e
   stream a test puts in their place (`io.StringIO`) is read and written like any; `stdout=sys.stderr` draws on
   stderr. A key is one character; the keys that type none are `KEY_ESC` ⎋, `KEY_RETURN` ↩,
   `KEY_PGUP` ⇞, `KEY_PGDN` ⇟, `KEY_HOME` ↖, `KEY_END` ↘, `KEY_DELETE` ⌦ and the arrows ↑ ↓ → ← -- the Mac's signs for them,
-  drawn so (`[⎋] back`). The shared labels are `y` yes, `n` no, `o` ok, `w` write, `?` unclear, `s` skip,
+  drawn so (`[⎋] back`). The shared labels are `y` yes, `n` no, `o` ok, `w` write, `b` back, `?` unclear, `s` skip,
   `@` later or agent, `u` undo, `e` edit, `v` view, `c` cycle, `q` quit, `Q` cancel, `A` apply and ⎋ back.
   `q` quits applying what is pending, `Q` cancels: quits with nothing of it applied; `C` is no key.
   `Prompt(..., discards=callback)`: the number of changes `Q` would throw away; when it is more than none, `Q`
