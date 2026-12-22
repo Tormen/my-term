@@ -25,6 +25,7 @@ my_term: what a tool can call (demo: python3 my_term.py <demo>)
   render(text, width)         Markdown as lines: bold, italic, lists, boxes, tables, fences     sample
   wrap(text, width)           literal text as lines: wrapped at words, never Markdown
   paint(text, how)            red, yellow, green, dim, bold or italic                           sample
+  tag(text, how)              a light-purple or dark-purple fill, its text readable on it       sample
   Terminal.mark(text, level)  a level of PRIORITY or TRAFFIC_LIGHT, never in the text's colour  sample
   plain(text)                 the text without escape codes
   cells(text)                 the cells it takes: wide characters, emoji, codes
@@ -250,6 +251,9 @@ if got is not None:              # None: thrown away (ZQ or :q!, or the editor e
 - **`paint(text, how)`**: TEXT in one of the house's colours -- `red` (attention now), `yellow` (attention that
   can wait), `green` (ok, done) -- or `dim` (secondary: a source, a date, a raw value), `bold` or `italic`.
   Markdown has no colour: a tool paints, and `render()` measures painted text without its codes.
+  **`tag(text, how)`**: TEXT on a filled background, `light-purple` (black text) or `dark-purple` (white text), so
+  it reads whatever the terminal's own colours are; nothing is added around it: `tag("[design]", "dark-purple")`
+  takes 8 cells. A text to be shortened is `cut()` first, then tagged or painted: a cut drops the closing code.
   **`Terminal.mark(text, level)`**: TEXT marked as a level -- asked by its meaning, never by a colour -- of one of
   two scales:
 

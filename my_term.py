@@ -1942,6 +1942,10 @@ PAINTS: Final[tuple[Paint, ...]] = ("red", "yellow", "green", "dim", "bold", "it
 SGR: Final[Mapping[str, tuple[int, int]]] = {
     "bold": (1, 22), "dim": (2, 22), "italic": (3, 23), "underline": (4, 24), "reverse": (7, 27),
     "red": (31, 39), "green": (32, 39), "yellow": (33, 39), "grey": (90, 39)}
+Tag = Literal["light-purple", "dark-purple"]
+TAGS: Final[tuple[Tag, ...]] = ("light-purple", "dark-purple")
+# each tag's text and background, in the 256 colours' fixed part (16-255): 0-15 are the terminal's own theme
+TAG_COLOURS: Final[Mapping[Tag, tuple[int, int]]] = {"light-purple": (16, 183), "dark-purple": (231, 91)}
 # the two scales a tool marks a level on (Terminal.mark) -- by its meaning, never by a colour: PRIORITY how much a
 # thing matters, TRAFFIC_LIGHT how a thing stands
 Priority = Literal["low", "normal", "high", "urgent"]
@@ -1956,6 +1960,7 @@ LEVEL_STYLES: Final[Mapping[Level, tuple[str, str]]] = {
     "low": ("grey", "dim"), "normal": ("", ""), "high": ("yellow", "reverse"), "urgent": ("red", "reverse"),
     "ok": ("green", "reverse"), "check": ("yellow", "reverse"), "attention": ("red", "reverse")}
 SGR_CODE: Final = re.compile(r"\x1b\[([0-9;]*)m")
+SGR_PART: Final = re.compile(r"[34]8;5;\d+|[34]8;2;\d+;\d+;\d+|\d+")   # one attribute: a 256 or RGB colour whole
 SGR_SPLIT: Final = re.compile(r"(\x1b\[[0-9;]*m)")     # split: the text between SGR codes, each code kept
 TOKEN: Final = re.compile(ESCAPE.pattern + r"|.", re.S)        # an escape code whole, else one character
 CODE_SPAN: Final = re.compile(r"(`[^`]*`)")
@@ -1980,6 +1985,16 @@ def paint(text: str, how: Paint) -> str:
     date, a raw value), bold or italic. render() measures it without its
     codes, so a tool may paint inside the text it renders."""
     return _styled(text, how)
+
+
+def tag(text: str, how: Tag) -> str:
+    """TEXT on a filled background, in the text colour that reads on it
+    whatever the terminal's own colours are: light-purple (black on it) or
+    dark-purple (white on it). Nothing is added around TEXT, and cells(),
+    plain() and wrapping take it as they take painted text. TEXT is plain:
+    a colour inside would end the tag's own."""
+    fg, bg = TAG_COLOURS[how]
+    return f"\x1b[38;5;{fg};48;5;{bg}m{text}\x1b[39;49m"
 
 
 def plain(text: str) -> str:
@@ -2020,27 +2035,32 @@ def _carry(rows: Sequence[str]) -> list[str]:
     """ROWS each standing alone: the styling still open where a row starts
     opened again there, and closed at its end -- so what a caller puts
     before a row (an indent, a bar) is never styled."""
-    state: dict[str, int] = {}
+    state: dict[str, str] = {}
     out: list[str] = []
     for row in rows:
         opened = "".join(f"\x1b[{c}m" for c in state.values())
         for m in SGR_CODE.finditer(row):
-            for p in (int(x) if x else 0 for x in m.group(1).split(";")):
+            for code in SGR_PART.findall(";".join(x or "0" for x in m.group(1).split(";"))):
+                p = int(code.split(";")[0])
                 if p == 0:
                     state.clear()
                 elif p in (1, 2):
-                    state["weight"] = p
+                    state["weight"] = code
                 elif p == 22:
                     state.pop("weight", None)
                 elif p in (3, 23, 4, 24, 7, 27):
                     if p < 20:
-                        state[str(p)] = p
+                        state[str(p)] = code
                     else:
                         state.pop(str(p - 20), None)
-                elif 30 <= p <= 37 or 90 <= p <= 97:
-                    state["colour"] = p
+                elif 30 <= p <= 38 or 90 <= p <= 97:
+                    state["colour"] = code
                 elif p == 39:
                     state.pop("colour", None)
+                elif 40 <= p <= 48 or 100 <= p <= 107:
+                    state["background"] = code
+                elif p == 49:
+                    state.pop("background", None)
         out.append(opened + row + ("\x1b[0m" if state else ""))
     return out
 
@@ -2241,6 +2261,7 @@ CATALOGUE: Final[Sequence[tuple[str, str, str]]] = (     # what a tool can call:
     ("render(text, width)", "Markdown as lines: bold, italic, lists, boxes, tables, fences", "sample"),
     ("wrap(text, width)", "literal text as lines: wrapped at words, never Markdown", ""),
     ("paint(text, how)", "red, yellow, green, dim, bold or italic", "sample"),
+    ("tag(text, how)", "a light-purple or dark-purple fill, its text readable on it", "sample"),
     ("Terminal.mark(text, level)", "a level of PRIORITY or TRAFFIC_LIGHT, never in the text's colour", "sample"),
     ("plain(text)", "the text without escape codes", ""),
     ("cells(text)", "the cells it takes: wide characters, emoji, codes", ""),
@@ -2270,7 +2291,7 @@ from a shell it shows what it finds:
   show <PNG>    draw the PNG at the cursor, {20} cells wide -- or say why not
   widen <COLUMNS>   ask the terminal for a window that wide; rc 0 when it is
   busy <SECONDS>    the busy line with its scanner for that long, then its result
-  sample        the paints, the levels mark() draws here, and one of everything
+  sample        the paints, the tags, the levels mark() draws here, and one of everything
                 render() draws, to check this terminal by eye
   edit [<EDITOR>]   write a text, images pasted in -- in EDITOR ('vim') when
                 given -- then print it and its images' files
@@ -2387,6 +2408,7 @@ def main(argv: Sequence[str]) -> int:
         style = sys.stdout.isatty()
         term = detect()         # measures ⚠️ here, so the table's border lines up; asks the text colour for mark()
         print(" ".join(paint(how, how) if style else how for how in PAINTS))
+        print(" ".join(tag(f"[{how}]", how) if style else f"[{how}]" for how in TAGS))
         print("   ".join(" ".join(term.mark(level, level) for level in scale) for scale in (PRIORITY, TRAFFIC_LIGHT)))
         print("\n".join(render(SAMPLE, min(shutil.get_terminal_size().columns, 100), style).lines))
         if style:
@@ -3752,6 +3774,33 @@ def t_render_cells(t: T) -> None:
     t.check("render measures painted text by its cells: 7 fit in 7", len(one.lines) == 1, repr(one.lines))
 
 
+def t_tag(t: T) -> None:
+    got = tag("[design]", "dark-purple"), tag("[brainstorm]", "light-purple")
+    t.check("the text on its fill, both colours put back",
+            got == ("\x1b[38;5;231;48;5;91m[design]\x1b[39;49m", "\x1b[38;5;16;48;5;183m[brainstorm]\x1b[39;49m"), repr(got))
+    t.check("measured without its codes", (cells(got[0]), cells(got[1])) == (8, 12), repr([cells(g) for g in got]))
+    t.check("plain gives the text back", (plain(got[0]), plain(got[1])) == ("[design]", "[brainstorm]"))
+    t.check("cut: whole where it fits, else by its cells", cut(got[0], 8) == got[0] and plain(cut(got[0], 5)) == "[des…",
+            repr((cut(got[0], 8), cut(got[0], 5))))
+    rows = wrap(tag("alpha beta gamma", "dark-purple") + " delta", 11)     # its 91 alone would read as bright red
+    t.check("wrapped: the fill closed at the row's end, both colours whole on the next", rows
+            == ["\x1b[38;5;231;48;5;91malpha beta\x1b[0m", "\x1b[38;5;231m\x1b[48;5;91mgamma\x1b[39;49m delta"], repr(rows))
+    rows = _carry(["\x1b[1;48;2;1;31;97mlong", "rest\x1b[49m", "bold\x1b[m", "none"])
+    t.check("an RGB fill carried whole, ended by 49; an empty code ends all", rows
+            == ["\x1b[1;48;2;1;31;97mlong\x1b[0m", "\x1b[1m\x1b[48;2;1;31;97mrest\x1b[49m\x1b[0m", "\x1b[1mbold\x1b[m", "none"],
+            repr(rows))
+
+    def light(n: int) -> float:       # WCAG's relative luminance of colour N of the 256 colours' cube
+        levels = [0 if v == 0 else 55 + 40 * v for v in ((n - 16) // 36, (n - 16) // 6 % 6, (n - 16) % 6)]
+        linear = [c / 255 / 12.92 if c <= 10 else ((c / 255 + 0.055) / 1.055) ** 2.4 for c in levels]
+        return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+
+    for how in TAGS:
+        low, high = sorted(light(n) for n in TAG_COLOURS[how])
+        ratio = (high + 0.05) / (low + 0.05)
+        t.check(f"{how}: its text reads on its fill, contrast {ratio:.1f} (WCAG AAA: 7)", ratio >= 7)
+
+
 def t_cut(t: T) -> None:
     import random   # here, not at the top: an import every start of my_term would pay
 
@@ -4483,6 +4532,7 @@ TESTS: Final[Sequence[tuple[str, Callable[[T], None]]]] = (
     ("cli: import my_term loads only what every start needs", t_import_light),
     ("catalogue: no argument, README", t_catalogue),
     ("render: cells, paint, plain", t_render_cells),
+    ("tag: filled, measured, wrapped, readable", t_tag),
     ("cut: in one pass, the loop's result -- 32 cuts of a 1000-char line in 120 cells under 0.25 s", t_cut),
     ("render: wrapping, lists, boxes, in a pipe", t_render_wrap),
     ("wrap: literal text, never Markdown, every row fits", t_wrap),
