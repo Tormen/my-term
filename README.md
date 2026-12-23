@@ -108,7 +108,10 @@ if got is not None:              # None: thrown away (ZQ or :q!, or the editor e
   Supply a label for each other key; a label overriding a shared key or naming an unoffered key raises
   `ValueError`. Keys given the same label are drawn as one group: `[B D E] folder`, `[1-3] as similar`,
   `[a-z 1-9] Quick Look` (three or more consecutive keys as a range).
-  Unoffered input rings the bell and is refused. `read` returns `None` after `wait` seconds (zero waits without
+  Unoffered input is refused and told, every time, on a line of its own after the key, then the key line again:
+  `    > 'x' is no key here`; a `y` or an `n` names the key that does its work where that one is offered
+  (`KEY_DOES`: `y` -> `o`, `n` -> `b`): `    > 'y' is no key here -- [o]k does it`. `Prompt(..., lead="    > ")`
+  starts the key line with `lead` each time it is drawn. `read` returns `None` after `wait` seconds (zero waits without
   a timeout); `draw=False` continues a timed wait without repeating the line. `draw()` draws it separately,
   before other output such as an image; follow it with `read(draw=False)`. Reuse the prompt across waits:
   split UTF-8 and arrow sequences stay pending. Esc alone is ⎋ when nothing follows it within 50 ms. A control
@@ -123,7 +126,7 @@ if got is not None:              # None: thrown away (ZQ or :q!, or the editor e
   caller, and keys typed while my_term asks the terminal something (the cursor for `show()`) are read next.
   When `v` is offered with its shared label, space returns `v`; otherwise space can be offered as its own key.
   `read(resized=callback)` returns `KEY_RESIZED` when the callback consumes a resize notification, within 100
-  ms. `read(refused=callback)` passes an unoffered key to the callback instead of ringing the bell; the
+  ms. `read(refused=callback)` passes an unoffered key to the callback instead of telling it; the
   callback can report it and redraw. `read(wake=fd)` returns `KEY_WAKE` the moment the file descriptor `fd` (the
   caller's background work writes to it) is readable and no key is, its bytes left for the caller to read; a key
   typed wins, and a key begun is finished first. The caller handles what each accepted key does.

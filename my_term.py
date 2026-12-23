@@ -323,6 +323,10 @@ KEY_LABELS: Final[Mapping[str, str]] = {
     "v": "view", "c": "cycle", "q": "quit", "Q": "cancel", "A": "apply",
     KEY_ESC: "back",
 }
+# a house key a prompt does not offer -> the house key that does its work where that one is offered: y (yes, it is
+# done) is o, n (no, it is not) is b, sending it back -- a refused y or n names it
+KEY_DOES: Final[Mapping[str, str]] = {"y": "o", "n": "b"}
+NO_KEY: Final = "    > {!r} is no key here"    # a refused key's line, the house's minor-detail prefix
 KEY_RESIZED: Final = "\x00resize"
 KEY_WAKE: Final = "\x00wake"         # read(wake=FD): FD became readable, its bytes left to the caller
 WOKE: Final = b"\x00wake"            # Prompt._byte for KEY_WAKE: longer than any byte it reads
@@ -502,7 +506,10 @@ class Prompt(_Keys):
     input raise EOFError. CHOSEN, a visible key drawn alone, is the key
     chosen before: its letter inside its brackets is drawn green.
     PLAIN_MARK, keys with a MARK: their marks are drawn without STYLE (in
-    a dim line, the words a key records read at full intensity).
+    a dim line, the words a key records read at full intensity). LEAD,
+    printable, starts the key line each time it is drawn ('    > ').
+    A key not offered is told on a line of its own, with the key that does
+    its work (KEY_DOES): "    > 'y' is no key here -- [o]k does it".
 
     q quits applying what is pending, Q cancels: quits with nothing of it
     applied. DISCARDS, the number of changes Q would throw away: when it
@@ -526,7 +533,9 @@ class Prompt(_Keys):
                  quiet: Sequence[str] = (), style: str = "", width: int | None = None,
                  wrap_before: str = "", indent: int = 0, submenu: bool = False, chosen: str = "",
                  discards: Callable[[], int] | None = None, write: Write | None = None,
-                 plain_mark: Sequence[str] = ()) -> None:
+                 plain_mark: Sequence[str] = (), lead: str = "") -> None:
+        if not lead.isprintable():
+            raise ValueError("lead must be printable")
         extra = {} if labels is None else dict(labels)
         marks = {} if mark is None else dict(mark)
         if write is not None and "w" in extra:
@@ -586,7 +595,10 @@ class Prompt(_Keys):
                     plain = k in plain_mark and style
                     text += " " + (f"\x1b[0m{marks[k]}\x1b[{style}m" if plain else marks[k])
                 self.parts.append((frozenset(group), text))
-        self.style, self.width, self.wrap_before, self.indent = style, width, wrap_before, indent
+        self.style, self.width, self.wrap_before, self.indent, self.lead = style, width, wrap_before, indent, lead
+        # what names a key a refused y or n points at: its own label, drawn alone ([o]k), never a group's
+        self.does = {k: self._label(k, extra[k] if k in extra else KEY_LABELS[k], False)
+                     for k in KEY_DOES.values() if k in visible}
         super().__init__(stdin)
         self.stdout = stdout
         self.discards = discards
@@ -635,20 +647,20 @@ class Prompt(_Keys):
 
         A line wider than WIDTH (the terminal's, unless given) is broken
         between keys -- before WRAP_BEFORE first -- and every row after the
-        first starts INDENT columns in."""
+        first starts INDENT columns in. LEAD, unstyled, starts the first row."""
         try:
             width = self.width or os.get_terminal_size(self._out().fileno()).columns or 80   # 0: a size nobody set
         except (OSError, ValueError):                                   # ValueError: a stream with no fd
             width = 80
         whole = " ".join(text for _, text in self.parts) + ": "
         rows: list[str] = []
-        if cells(whole) <= width:
+        if cells(self.lead + whole) <= width:
             rows.append(whole)
         else:
             row = ""
             for i, (keys, text) in enumerate(self.parts):
                 text += ": " if i == len(self.parts) - 1 else ""
-                room = width - (self.indent if rows else 0)
+                room = width - (self.indent if rows else cells(self.lead))
                 if row and (self.wrap_before in keys or cells(f"{row} {text}") > room):
                     rows.append(row)
                     row = text
@@ -658,8 +670,15 @@ class Prompt(_Keys):
         line = ("\n" + " " * self.indent).join(rows)
         if self.style:
             line = f"\x1b[{self.style}m{line}\x1b[0m"
-        self._out().write(line)
+        self._out().write(self.lead + line)
         self._out().flush()
+
+    def no_key(self, key: str) -> str:
+        """The line telling that KEY is none of this prompt's: "    > 'y' is
+        no key here", and the offered key that does its work, KEY_DOES,
+        when one does: " -- [o]k does it"."""
+        does = self.does.get(KEY_DOES.get(key, ""), "")
+        return NO_KEY.format(key) + (f" -- {does} does it" if does else "")
 
     def discard(self) -> None:
         """Discard typed-ahead input before showing a new question. Input
@@ -686,7 +705,8 @@ class Prompt(_Keys):
 
         WAIT zero waits indefinitely; DRAW false continues a timed wait
         without repeating the line. RESIZED consumes resize notifications;
-        REFUSED receives each unoffered key, or it rings the bell. WAKE, a
+        REFUSED receives each unoffered key; without it the key is told
+        (no_key) on a line of its own and the key line drawn again. WAKE, a
         file descriptor the caller's background work writes to: KEY_WAKE the
         moment it is readable and no key is, its bytes left for the caller to
         read. Input that is no terminal (a pipe, a file, a StringIO) gives a
@@ -743,9 +763,10 @@ class Prompt(_Keys):
                             self.draw()
                             continue
                     return key
-                if refused is None:
-                    self._out().write("\a")
-                    self._out().flush()
+                if refused is None:             # told, every time, under the key typed; then the keys again
+                    shown = key if key.isprintable() else ""
+                    self._out().write(f"{shown}\n{self.no_key(key or said)}\n")
+                    self.draw()
                 else:
                     refused(key or said)
         finally:
@@ -2919,6 +2940,39 @@ def t_prompt_back(t: T) -> None:
             pass
 
 
+def t_prompt_no_key(t: T) -> None:
+    # py/my-rollout 0ffb75d003 (py/my-ai J): its step prompt told "'y' is no key here -- [o]k does it" itself; my-ai's
+    # walk said "'y' is no key here" once, naming no key -- one owner now: Prompt tells it, every time, no bell
+    out = io.StringIO()
+    p = Prompt(("o", "w", "s", "@", "b", "?", KEY_RETURN), {KEY_RETURN: "done"}, io.StringIO("y\nn\nx\ny\no\n"),
+               out, quiet=(KEY_RETURN,), lead="    > ")
+    got = p.read()
+    line = "    > [o]k [w]rite [s]kip [@] later or agent [b]ack [?] unclear: "
+    t.check("the step prompt: y and n name the key that does their work, x none, each time; then o",
+            got == "o" and out.getvalue() == (
+                f"{line}y\n    > 'y' is no key here -- [o]k does it\n{line}n\n    > 'n' is no key here -- [b]ack does it\n"
+                f"{line}x\n    > 'x' is no key here\n{line}y\n    > 'y' is no key here -- [o]k does it\n{line}"),
+            repr((got, out.getvalue())))
+    out = io.StringIO()
+    p = Prompt(("s", "b"), None, io.StringIO("y\n\x01\nb\n"), out)
+    got = p.read()
+    t.check("o not offered: y names none; an unprintable key not echoed, told by its repr; no bell",
+            got == "b" and out.getvalue() == "[s]kip [b]ack: y\n    > 'y' is no key here\n[s]kip [b]ack: \n"
+            "    > '\\x01' is no key here\n[s]kip [b]ack: ", repr((got, out.getvalue())))
+    out = io.StringIO()
+    Prompt(("o", "s"), stdout=out, width=20, indent=6, lead="    > ").draw()
+    t.check("lead counts in the first row's width", out.getvalue() == "    > [o]k [s]kip: ", repr(out.getvalue()))
+    out = io.StringIO()
+    Prompt(("o", "s", "b"), stdout=out, width=20, indent=6, lead="    > ").draw()
+    t.check("lead too wide with the keys: they wrap", out.getvalue() == "    > [o]k [s]kip\n      [b]ack: ",
+            repr(out.getvalue()))
+    try:
+        Prompt(("o",), lead="\x1b[2m")
+        t.check("an unprintable lead refused", False)
+    except ValueError:
+        pass
+
+
 def t_prompt_write(t: T) -> None:
     # the user, 2026-12-08, of my-rollout's step prompt: 'please ensure that we always also have a w[rite] that opens
     # an editor (or my-term editor) please!' -- every prompt that takes words offers w by write=, no code of its own
@@ -4484,6 +4538,7 @@ TESTS: Final[Sequence[tuple[str, Callable[[T], None]]]] = (
     ("prompt: alias discard and resize", t_prompt_controls),
     ("prompt: q quits, Q cancels and asks when typed work would be lost, C is no key", t_prompt_quit),
     ("prompt: b back is a shared key, override refused", t_prompt_back),
+    ("prompt: a key not offered is told with the key that does its work", t_prompt_no_key),
     ("prompt: write= offers w, the editor behind it", t_prompt_write),
     ("prompt: w again opens on the words given before", t_prompt_write_again),
     ("prompt: w in my own editor on a terminal", t_prompt_write_own),
