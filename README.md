@@ -18,6 +18,7 @@ my_term: what a tool can call (demo: python3 my_term.py <demo>)
   Terminal.draws()            whether an image is drawn here                                    kind
   cell_size()                 a cell's height and width in pixels
   Prompt(keys, labels)        one key, no Enter: house labels, groups, marks, w writes, ⎋ back
+  drop_pending(fd)            typed-ahead keys and late replies dropped before a question
   line(prompt, value)         one line edited in place: Tab completes from choices, ⎋
   widen(term, cols)           the window made at least COLS wide                                widen 120
   Busy(text)                  a scanner beside slow work, then its result and time              busy 3
@@ -87,7 +88,9 @@ if got is not None:              # None: thrown away (ZQ or :q!, or the editor e
   XTVERSION for itself, so tmux is asked instead: the terminal its client names (`client_termtype`) and whether
   `allow-passthrough` is on. Not a terminal, or no answer within 2 s: `other`, and no image is drawn. The wait is
   that long because answers over ssh were seen to take more than 0.2 s, and one that comes after the wait is
-  echoed by the tty.
+  echoed by the tty, and read by the next prompt. `UNANSWERED` lists each question that ended without its answer:
+  `said()` is a line for the tool's log -- the seconds waited, why it ended (`time up`, `empty read`), the replies
+  that came, never what was typed -- and the caller clears the list.
   Directly, the same question measures `⚠️`: written between two cursor reports (DSR), then wiped (the cursor put
   back, the line cleared from there on); the columns it moved (`emoji_cells`, in `said()` when not 2) are what
   `cells()` counts for it from then on -- 2 when not measured (inside tmux, no answer, the line wrapped).
@@ -122,14 +125,19 @@ if got is not None:              # None: thrown away (ZQ or :q!, or the editor e
   Input that is no terminal (a pipe, a file, a `StringIO`: a tool's tests) gives one key per line, the line's
   first character -- an empty line ↩ -- read with `readline()`, waiting for a line whatever `wait` says;
   `discard()` keeps its lines. `discard()` clears typed-ahead input on a
-  terminal before a new question; reads otherwise keep it, so a key followed by text leaves that text for the
-  caller, and keys typed while my_term asks the terminal something (the cursor for `show()`) are read next.
+  terminal before a new question, as `drop_pending()` does; reads otherwise keep it, so a key followed by text
+  leaves that text for the caller, and keys typed while my_term asks the terminal something (the cursor for
+  `show()`) are read next.
   When `v` is offered with its shared label, space returns `v`; otherwise space can be offered as its own key.
   `read(resized=callback)` returns `KEY_RESIZED` when the callback consumes a resize notification, within 100
   ms. `read(refused=callback)` passes an unoffered key to the callback instead of telling it; the
   callback can report it and redraw. `read(wake=fd)` returns `KEY_WAKE` the moment the file descriptor `fd` (the
   caller's background work writes to it) is readable and no key is, its bytes left for the caller to read; a key
   typed wins, and a key begun is finished first. The caller handles what each accepted key does.
+- **`drop_pending(fd, wait=0.1)`**, called right before a question is shown, for a tool that reads its answer
+  itself (`readline()`): what was typed on the terminal `fd` before it, and a terminal's reply that comes within
+  `wait` seconds, is dropped and not echoed, so the answer was typed after the question. `fd` that is no terminal
+  keeps its input, with no wait.
 - `Prompt(..., write=Write(what, keep_dir, info="", editor="", text="", images=()))`, for every prompt that
   takes words: `w` is offered with its shared label, `[w]rite`, and opens `edit()` with those arguments -- my own
   editor, or the tool's configured `editor` -- pictures pasted in, `text` and `images` there to change (for `w`
