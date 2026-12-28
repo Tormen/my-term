@@ -1,9 +1,11 @@
 # my-term
 
 One Python module, `my_term.py`, for **terminal detection**, **images pasted or shown**, **interactive key
-prompts**, **a one-line editor**, **the window's width**, **a busy line**, **rich text** and **a free-text editor** -- for iTerm2 on macOS and Secure ShellFish on iOS and
-iPadOS, directly or inside tmux, over ssh or not. A tool asks it by capability and never looks at a terminal
-itself, so a new terminal changes this file alone.
+prompts**, **a one-line editor**, **the window's width**, **a busy line**, **rich text**, **a full-screen viewer**
+and **a free-text editor** -- for iTerm2 on macOS and Secure ShellFish on iOS and
+iPadOS, directly or inside tmux, over ssh or not. Every `my-*` tool views and edits text through `view()` and
+`edit()`, both drawing Markdown with `render()` so every view and editor shares one look and feel. A tool asks
+this module by capability and never looks at a terminal itself, so a new terminal changes this file alone.
 
 Standard library only, Python 3.9 or newer, macOS or Linux (it uses `termios`).
 
@@ -33,6 +35,7 @@ my_term: what a tool can call (demo: python3 my_term.py <demo>)
   image_from(text, dir)       a pasted image (a path, base64) as a file, else None
   show(term, png, ...)        a PNG drawn at a place on the screen                              show <PNG>
   clear_images(term)          every picture show() drew taken off the screen
+  view(text, title)           Markdown or text full screen: scroll, search, q                   view
   edit(what, keep_dir)        free text: arrows across lines, vi keys, images pasted            edit
 ```
 
@@ -75,6 +78,8 @@ print(my_term.paint("q3", "red") + " " + my_term.paint("q4", "yellow"))
 print("\n" * 9)                # the text first, 10 rows kept free for the image
 if not my_term.show(term, png, cols=40, rows=10, up=10, col=1):
     print(png_path)              # cannot be drawn here: name the file
+
+my_term.view(markdown_text, "notes.md")       # full-screen viewer: scroll, / search (case-insensitive), q
 
 got = my_term.edit("your answer to #7", keep_dir, info=item_text, editor=conf_editor)   # "" or "vim"
 if got is not None:              # None: thrown away (ZQ or :q!, or the editor ended non-zero)
@@ -128,7 +133,11 @@ if got is not None:              # None: thrown away (ZQ or :q!, or the editor e
   terminal before a new question, as `drop_pending()` does; reads otherwise keep it, so a key followed by text
   leaves that text for the caller, and keys typed while my_term asks the terminal something (the cursor for
   `show()`) are read next.
-  When `v` is offered with its shared label, space returns `v`; otherwise space can be offered as its own key.
+  When `v` is offered with its shared label, space returns `v` (`[v]iew (space)`) -- unless the caller offers `" "`
+  with a label: then it is a key of its own, drawn by its name, `[v]iew [space] next page`.
+  `read(fresh=True)` takes only a key pressed once the key line is on the screen: the line drawn and its output
+  drained, everything typed before is dropped, as `discard()` does (a key within its 0.1 s too), then `wait` starts;
+  a terminal that refuses it raises `EOFError`. Input that is no terminal keeps its lines.
   `read(resized=callback)` returns `KEY_RESIZED` when the callback consumes a resize notification, within 100
   ms. `read(refused=callback)` passes an unoffered key to the callback instead of telling it; the
   callback can report it and redraw. `read(wake=fd)` returns `KEY_WAKE` the moment the file descriptor `fd` (the
@@ -186,7 +195,8 @@ if got is not None:              # None: thrown away (ZQ or :q!, or the editor e
   left. `f.leave()` before output that must stay on the screen after, a result or an error: the screen is as it
   was before, erased below the cursor (`ESC [ J`: a terminal that keeps the frame's rows shows no tails of
   them), and what follows is written below it. When the block ends -- raised, Ctrl-C among it -- the frame is
-  left, once. Not a terminal: no escape codes, the output as it comes.
+  left, once. A `Frame` nested inside another on the same stream shares its alternate screen and does not leave
+  it on exit. Not a terminal: no escape codes, the output as it comes.
 - **`image_from(text, keep_dir)` -> `Pasted | None`**: a path naming a readable image file here is that file
   (ShellFish uploads a pasted image and types its path; a file dragged in); an absolute image path that is not here
   is `elsewhere` (iTerm2's "Save to Temp File and Paste Path" over ssh types a path on the Mac), with the hint to
@@ -209,13 +219,16 @@ if got is not None:              # None: thrown away (ZQ or :q!, or the editor e
   tool that drew calls it before it leaves -- in a `finally`, Ctrl-C among the ways out -- so no picture is left
   over the shell's lines.
 - **`render(text, width, style=True)` -> `Rendered`**: TEXT in the house's Markdown as lines of at most `width`
-  cells -- pass `min(<the terminal's columns>, 100)`. `style=False` (`stdout.isatty()` is the caller's test) gives
-  the same lines without escape codes, emphasis as written. Each source line stays a line: wrapped at words, a word
-  wider than the room alone, never split; an indented line keeps its indent on every row.
-  - `**bold**`, `*italic*`; `` `code` `` stays as written, backticks too.
-  - `# heading` bold and underlined, `## heading` bold; the `#`s are kept in a pipe.
-  - `- item` and `1. item` wrap under their own text; `> text` is drawn in the one-sided box, `| ` on every row.
-  - A Markdown table (`| a | b |`, then its `|---|` row) is drawn with box characters, its header row bold;
+  cells -- pass `min(<the terminal's columns>, 100)`, or the window's width. `style=False` (`stdout.isatty()` is
+  the caller's test) gives the same lines without escape codes, emphasis as written. Each source line stays a
+  line: wrapped at words, a word wider than the room alone, never split; an indented line keeps its indent on
+  every row.
+  - `**bold**`, `*italic*`; `` `code` `` stays plain as written (no grey box, no red, no added spaces around it).
+  - `# heading` bold and underlined, `## heading` (and deeper) bold, without their `#`s when styled (kept in a
+    pipe); everything belonging to a heading is indented two spaces under its title.
+  - `- item` and `1. item` hang their later lines under the first line's text (indented under their heading when
+    inside one); `> text` is drawn in the one-sided box, `| ` on every row.
+  - A Markdown table (`| a | b |`, then its `|---|` row) is drawn with thin lines (no outer box, header row bold);
     columns are sized by `cells()`, and when it is wider than `width` the widest column is narrowed and its cells
     wrapped -- a word longer than its cell is the one place a word is split.
   - A fenced block (```` ``` ```` to ```` ``` ````) -- code, ASCII art -- is kept as written behind a dim `▏`,
@@ -230,15 +243,28 @@ if got is not None:              # None: thrown away (ZQ or :q!, or the editor e
   line that fits stays exactly as written, its spaces among it; a longer one is wrapped at words, its indent kept
   on every row, and a word wider than the room is split, so no row is wider. Painted text is carried across a
   row's end as in `render()`.
+- **`view(text, title="", *, markdown=True)` -> `None`**: full-screen viewer in `Frame()` (the screen before it
+  is back when it ends, and a `Frame` nested inside another shares the outer alternate screen), drawing Markdown
+  with `render()` at the window's width (or literal text with `wrap()` when `markdown=False`). Every `my-*` tool
+  views text through `view()` and edits text through `edit()`, both drawing Markdown with `render()` for one
+  consistent look and feel. Its keys follow `less`: `↑`/`↓`, `j`/`k`, `Enter`, `y` scroll a line; `Space`, `f`,
+  `PgDn`, `b`, `PgUp` scroll a page; `d`/`Ctrl+D`, `u`/`Ctrl+U` scroll half a page; `g`/`<`/`Home` and
+  `G`/`>`/`End` jump to top and bottom; `/` and `?` search ignoring case (`n`/`N` next and previous match, empty
+  Enter repeats, `Esc` cancels or clears highlights); `q` or `Q` quits; `Ctrl+C` raises `KeyboardInterrupt`.
+  Window resizes re-render at the new width. When stdin or stdout is no terminal, the rendered lines are printed
+  to stdout.
 - **`edit(what, keep_dir, text="", images=(), info="", editor="")` -> `Edited | None`**: free text written at the
   terminal, images pasted into it. `Edited.text` holds each image as `[image N]`, `Edited.images` the files, the
   Nth for `[image N]`; `None`: thrown away. `text` and `images` are there to edit at the start.
-  - My own editor (`editor=""`): `what` and the keys in a band above the text, the text below, redrawn in place
-    after each key -- a line wider than the window wraps, a text taller than it scrolls. Arrows, Home, End, PgUp,
-    PgDn, Backspace and Delete, across lines too; Enter breaks a line, Tab types four spaces. **Ctrl+S saves**,
-    **Ctrl+C** raises `KeyboardInterrupt` as `Prompt` does. **Esc** gives a few vi keys: `h j k l 0 $ x dd`, `i a
-    A I o O` back to writing, `ZZ`, `:wq` or `:x` saves, `ZQ` or `:q!` throws the text away (a `:` command is
-    typed in the band; Esc leaves it).
+  - My own editor (`editor=""`): full screen in `Frame()` (the screen before it is back when it ends). `info`
+    (when given) stands on top, drawn by `render()` at the window's width and scrolled on its own (`Ctrl+U`/`D`
+    half-page, `Ctrl+B`/`F` or `Shift`/`Alt`/`Ctrl`+`PgUp`/`PgDn` page, `Shift`/`Alt`/`Ctrl`+`↑`/`↓` line) when
+    longer than its part, never part of the text; below a divider stand `what` and the keys, and below that the
+    text to write (at least 5 lines kept for writing even on a long `info`) -- a line wider than the window wraps,
+    a text taller than it scrolls. Arrows, Home, End, PgUp, PgDn, Backspace and Delete, across lines too; Enter
+    breaks a line, Tab types four spaces. **Ctrl+S saves**, **Ctrl+C** raises `KeyboardInterrupt` as `Prompt` does.
+    **Esc** gives a few vi keys: `h j k l 0 $ x dd`, `i a A I o O` back to writing, `ZZ`, `:wq` or `:x` saves, `ZQ`
+    or `:q!` throws the text away (a `:` command is typed in the band; Esc leaves it).
   - **Cmd+V of an image**: a paste is taken whole when it ends, nothing drawn while it comes in (base64 runs to
     100s of KB). Wholly an image -- its path first (iTerm2's "Save to Temp File and Paste Path", ShellFish's
     uploaded file), else its base64 (`image_from`, written into `keep_dir`) -- it is `[image N]` at the cursor,
@@ -300,7 +326,7 @@ One protocol, kitty's: both terminals draw it, and only it passes tmux. iTerm2's
 ```
 usage: my_term.py [-h] [--version] [--run-tests [<filter> | --list | --titles <FILE>]]
                   [kind | show <PNG> | widen <COLUMNS> | busy <SECONDS> | sample |
-                  edit [<EDITOR>] | record <FIXTURE>]
+                  view [<FILE>] | edit [<EDITOR>] | record <FIXTURE>]
 ```
 
 - `python3 my_term.py` -- what a tool can call, the list above.
@@ -313,6 +339,8 @@ usage: my_term.py [-h] [--version] [--run-tests [<filter> | --list | --titles <F
 - `python3 my_term.py sample` -- one of everything `render()` draws, each colour and each level `mark()` draws
   here by name, and a double-height line, to check a terminal by eye: does the table's border line up beside `⚠️` (measured by `detect()` first),
   does italic show, is the double-height line two rows tall?
+- `python3 my_term.py view [<FILE>]` -- view a Markdown file (or the sample) full screen with `less`'s keys
+  (scroll, case-insensitive `/` search, `q`).
 - `python3 my_term.py edit [<EDITOR>]` -- write a text, paste images into it, then it and its images' files are
   printed; in EDITOR (`vim`) when given. Nothing is kept but the pasted images' files.
 - `python3 my_term.py record <FIXTURE>` -- the same edit, its input recorded into FIXTURE for the tests to replay:

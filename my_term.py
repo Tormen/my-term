@@ -2,10 +2,10 @@
 """my_term -- the one module that knows the terminal.
 
 Which terminal it is, an image pasted into it, an image shown in it, a
-key prompt, one line edited, the window's width, a busy line, rich text, free text edited: for iTerm2 (macOS) and Secure
+key prompt, one line edited, the window's width, a busy line, rich text, a full-screen viewer and a free-text editor: for iTerm2 (macOS) and Secure
 ShellFish (iOS, iPadOS), directly or inside tmux, over ssh or not. A tool
 asks it by capability -- detect(), image_from(), show(), Prompt, line(), widen(),
-Busy, render(), edit() -- and never
+Busy, render(), view(), edit() -- and never
 looks at a terminal itself, so a new terminal changes this file alone.
 
 Python 3.9 grammar and the standard library only. `python3 my_term.py -h`
@@ -18,6 +18,7 @@ import base64
 import binascii
 import codecs
 import colorsys
+import contextlib
 import fcntl
 import hashlib
 import io
@@ -27,6 +28,7 @@ import re
 import select
 import shlex
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -373,6 +375,7 @@ KEY_LABELS: Final[Mapping[str, str]] = {
 # a house key a prompt does not offer -> the house key that does its work where that one is offered: y (yes, it is
 # done) is o, n (no, it is not) is b, sending it back -- a refused y or n names it
 KEY_DOES: Final[Mapping[str, str]] = {"y": "o", "n": "b"}
+KEY_NAMES: Final[Mapping[str, str]] = {" ": "space"}     # a key whose character shows nothing: drawn by its name
 NO_KEY: Final = "    > {!r} is no key here"    # a refused key's line, the house's minor-detail prefix
 KEY_RESIZED: Final = "\x00resize"
 KEY_WAKE: Final = "\x00wake"         # read(wake=FD): FD became readable, its bytes left to the caller
@@ -431,14 +434,16 @@ def _prefix_cells(text: str) -> Iterator[int]:
 def keys_text(keys: Sequence[str]) -> str:
     """KEYS as a group of them is drawn: a run of three or more consecutive
     characters as its first and last ('1-3', 'a-z'), any other key alone,
-    all apart by a space: 'B D E', 'a-z 1-9'."""
+    all apart by a space: 'B D E', 'a-z 1-9'. A key of KEY_NAMES is drawn by
+    its name: 'n space'."""
     runs: list[list[str]] = []
     for key in keys:
         if runs and ord(key) == ord(runs[-1][-1]) + 1:
             runs[-1].append(key)
         else:
             runs.append([key])
-    return " ".join(f"{run[0]}-{run[-1]}" if len(run) >= 3 else " ".join(run) for run in runs)
+    named = [[KEY_NAMES.get(key, key) for key in run] for run in runs]
+    return " ".join(f"{run[0]}-{run[-1]}" if len(run) >= 3 else " ".join(run) for run in named)
 
 
 def key_mode(fd: int) -> tuple[list[Any], list[Any]]:
@@ -557,6 +562,9 @@ class Prompt(_Keys):
     printable, starts the key line each time it is drawn ('    > ').
     A key not offered is told on a line of its own, with the key that does
     its work (KEY_DOES): "    > 'y' is no key here -- [o]k does it".
+    The space bar is a second key for v wherever v is offered with its
+    shared label -- unless LABELS names " ", then a key of its own, drawn
+    '[space] next page'.
 
     q quits applying what is pending, Q cancels: quits with nothing of it
     applied. DISCARDS, the number of changes Q would throw away: when it
@@ -603,9 +611,7 @@ class Prompt(_Keys):
             raise ValueError("labels must be printable and nonempty")
         if any(k not in KEY_LABELS and k not in extra for k in keys):
             raise ValueError("each key needs a shared or caller label")
-        self.space_is_view = "v" in keys and "v" not in extra
-        if self.space_is_view and " " in keys:
-            raise ValueError("space is already the alias for view")
+        self.space_is_view = "v" in keys and "v" not in extra and " " not in extra
         if set(quiet) - set(keys) or set(marks) - (set(keys) - set(quiet)):
             raise ValueError("quiet keys must be offered and marks must name visible keys")
         if any(not text or not text.isprintable() for text in marks.values()):
@@ -686,7 +692,8 @@ class Prompt(_Keys):
 
     @staticmethod
     def _label(key: str, label: str, chosen: bool) -> str:
-        drawn = paint(key, "green") if chosen else key    # green on, then 39: a style around the line goes on
+        name = KEY_NAMES.get(key, key)
+        drawn = paint(name, "green") if chosen else name  # green on, then 39: a style around the line goes on
         return f"[{drawn}]{label[1:]}" if label.startswith(key) else f"[{drawn}] {label}"
 
     def draw(self) -> None:
@@ -747,7 +754,8 @@ class Prompt(_Keys):
         return {"": KEY_RETURN, "\x1b": KEY_ESC}.get(first, first), line
 
     def read(self, wait: float = 0, draw: bool = True, resized: Callable[[], bool] | None = None,
-             refused: Callable[[str], None] | None = None, wake: int | None = None) -> str | None:
+             refused: Callable[[str], None] | None = None, wake: int | None = None,
+             fresh: bool = False) -> str | None:
         """Draw the line and return an offered key, or None after WAIT seconds.
 
         WAIT zero waits indefinitely; DRAW false continues a timed wait
@@ -756,10 +764,13 @@ class Prompt(_Keys):
         (no_key) on a line of its own and the key line drawn again. WAKE, a
         file descriptor the caller's background work writes to: KEY_WAKE the
         moment it is readable and no key is, its bytes left for the caller to
-        read. Input that is no terminal (a pipe, a file, a StringIO) gives a
-        key per line, the line's first character; there a read waits for a
-        line, whatever WAIT and WAKE say. The terminal mode is restored on
-        every return or exception.
+        read. FRESH: only a key pressed once the line is on the screen counts;
+        what was typed before, or within LATE_WAIT after, is dropped
+        (discard()), WAIT counted from then; a terminal that refuses this
+        gives no key: EOFError. Input that is no terminal (a pipe, a file, a
+        StringIO) gives a key per line, the line's first character; there a
+        read waits for a line, whatever WAIT, WAKE and FRESH say. The terminal
+        mode is restored on every return or exception.
         """
         if wait < 0:
             raise ValueError("wait must not be negative")
@@ -770,6 +781,12 @@ class Prompt(_Keys):
         try:
             if draw:
                 self.draw()
+            if fresh and tty:
+                try:
+                    termios.tcdrain(fd)
+                    self.discard()
+                except (OSError, termios.error) as e:
+                    raise EOFError("the terminal refused to drop what was typed before") from e
             end = time.monotonic() + wait
             while True:
                 if resized is not None and resized():
@@ -807,6 +824,8 @@ class Prompt(_Keys):
                             if saved is not None:
                                 termios.tcsetattr(fd, termios.TCSANOW, raw)
                         if not wrote:
+                            if tty and resized is not None and _FRAMES.get(_stream_key(self._out()), 0) > 0:
+                                return KEY_RESIZED
                             self.draw()
                             continue
                     return key
@@ -818,7 +837,8 @@ class Prompt(_Keys):
                     refused(key or said)
         finally:
             if saved is not None:
-                termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+                with contextlib.suppress(termios.error):    # a terminal gone has no mode; its EOFError goes on
+                    termios.tcsetattr(fd, termios.TCSADRAIN, saved)
 
 
 # -------------------------------------------------------------------------
@@ -1357,6 +1377,15 @@ FRAME_ON: Final = "\x1b[?1049h"         # the terminal's alternate screen, as le
 FRAME_OFF: Final = "\x1b[?1049l\x1b[J"  # ...left: the screen as it was before, erased below the cursor --
                                         # a terminal that keeps the frame's rows shows no tails of them
 FRAME_CLEAR: Final = "\x1b[H\x1b[2J"    # the cursor home, the screen cleared
+_FRAMES: Final[dict[int, int]] = {}     # active Frame() depth per terminal stream, so an inner Frame keeps the screen
+
+
+def _stream_key(out: TextIO) -> int:
+    """An identifier for OUT across Frame()s on the same terminal."""
+    try:
+        return out.fileno()
+    except (OSError, ValueError):
+        return id(out)
 
 
 class Frame:
@@ -1364,9 +1393,10 @@ class Frame:
     `with Frame() as f:` -- f.clear() before each view drawn, f.leave()
     before output that must stay on the screen after (a result, an error).
     When the block ends -- raised, Ctrl-C among it -- the frame is left, so
-    the screen is as it was before plus what was said after leave(). Not a
-    terminal: no escape codes, the output as it comes. It writes STDOUT,
-    sys.stdout unless given."""
+    the screen is as it was before plus what was said after leave(). A Frame
+    nested inside another on the same stream shares its alternate screen and
+    does not leave it on exit. Not a terminal: no escape codes, the output
+    as it comes. It writes STDOUT, sys.stdout unless given."""
 
     def __init__(self, stdout: TextIO | None = None) -> None:
         self.out = sys.stdout if stdout is None else stdout
@@ -1374,8 +1404,14 @@ class Frame:
         self.framed = False
 
     def __enter__(self) -> Frame:
-        self._write(FRAME_ON)
-        self.framed = True
+        if not self.framed:
+            if self.live:
+                key = _stream_key(self.out)
+                depth = _FRAMES.get(key, 0)
+                _FRAMES[key] = depth + 1
+                if depth == 0:
+                    self._write(FRAME_ON)
+            self.framed = True
         return self
 
     def __exit__(self, kind: type[BaseException] | None, value: BaseException | None, trace: object) -> None:
@@ -1389,8 +1425,15 @@ class Frame:
     def leave(self) -> None:
         """The frame left, once: what is written next stays on the normal screen."""
         if self.framed:
-            self._write(FRAME_OFF)
             self.framed = False
+            if self.live:
+                key = _stream_key(self.out)
+                depth = max(0, _FRAMES.get(key, 1) - 1)
+                if depth == 0:
+                    _FRAMES.pop(key, None)
+                    self._write(FRAME_OFF)
+                else:
+                    _FRAMES[key] = depth
 
     def _write(self, code: str) -> None:
         if self.live:
@@ -1414,7 +1457,16 @@ def osc7(folder: str) -> str:
     return f"\x1b]7;file://{socket.gethostname()}{urllib.parse.quote(os.path.abspath(folder))}\x1b\\"
 PASTE_START: Final = "\x1b[200~"
 PASTE_END: Final = "\x1b[201~"
-EDIT_SEQUENCES: Final[Mapping[str, str]] = {k.decode("ascii"): v for k, v in SEQUENCES.items()}
+EDIT_MIN_ROWS: Final = 5                 # rows kept for writing even when info= is hundreds of lines long
+EDIT_INFO_SCROLL: Final[Mapping[str, str]] = {
+    "\x1b[1;2A": "info_up", "\x1b[1;2B": "info_down",       # Shift+↑/↓
+    "\x1b[1;3A": "info_up", "\x1b[1;3B": "info_down",       # Alt+↑/↓
+    "\x1b[1;5A": "info_up", "\x1b[1;5B": "info_down",       # Ctrl+↑/↓
+    "\x1b[5;2~": "info_pgup", "\x1b[6;2~": "info_pgdn",     # Shift+PgUp/PgDn
+    "\x1b[5;3~": "info_pgup", "\x1b[6;3~": "info_pgdn",     # Alt+PgUp/PgDn
+    "\x1b[5;5~": "info_pgup", "\x1b[6;5~": "info_pgdn",     # Ctrl+PgUp/PgDn
+}
+EDIT_SEQUENCES: Final[Mapping[str, str]] = {**{k.decode("ascii"): v for k, v in SEQUENCES.items()}, **EDIT_INFO_SCROLL}
 IMAGE_MARK: Final = re.compile(r"\[image ([0-9]+)\]")
 IMAGE_MARK_BEFORE: Final = re.compile(r"\[image [0-9]+\]$")
 EDIT_TAB: Final = "    "                 # Tab types four spaces: a tab's width is the terminal's to choose
@@ -1455,9 +1507,16 @@ def edit(what: str, keep_dir: str, text: str = "", images: Sequence[str] = (), i
     pasted into it: the text and its images, or None when it was thrown away.
 
     TEXT (and its IMAGES, the Nth for `[image N]` in it) is there to edit at
-    the start. My own editor, unless EDITOR is given: WHAT and the keys in
-    a band above the text, the text below it, redrawn in place after each
-    key -- a line wider than the window wraps, a text taller than it scrolls.
+    the start. My own editor, unless EDITOR is given, takes the whole window
+    in the alternate screen (Frame, restoring the screen before it when it
+    ends): INFO (when given) on top, drawn by render() at the window's width
+    (bold headings without `#`, indented sections, hanging bullets, plain
+    code, thin-line tables) and scrolled on its own (Ctrl+U/D half-page,
+    Ctrl+B/F or Shift/Alt/Ctrl+PgUp/PgDn page, Shift/Alt/Ctrl+↑/↓ line) when
+    longer than its part, never part of the text; WHAT and the keys in a band
+    below it, and the text to write below that (at least EDIT_MIN_ROWS lines
+    kept for writing even on a long INFO) -- a line wider than the window
+    wraps, a text taller than it scrolls.
     Arrows, Home, End, PgUp, PgDn, Backspace and Delete, across lines too;
     Esc gives a few vi keys (EDIT_VI_HINT). Ctrl+S saves (vi: ZZ, :wq, :x),
     vi's ZQ or :q! throws the text away (None), Ctrl+C raises KeyboardInterrupt as Prompt
@@ -1493,7 +1552,7 @@ def edit(what: str, keep_dir: str, text: str = "", images: Sequence[str] = (), i
     if not src.isatty():
         kept = list(images)
         return _finished(_image_lines(src.read().replace("\r\n", "\n"), kept, keep_dir), kept)
-    return _Editor(what, keep_dir, text, images, src, sys.stdout if stdout is None else stdout).run()
+    return _Editor(what, keep_dir, text, images, info, src, sys.stdout if stdout is None else stdout).run()
 
 
 def _finished(text: str, images: Sequence[str]) -> Edited:
@@ -1587,13 +1646,13 @@ def _image_said(got: Pasted) -> str:
 
 
 class _Editor:
-    """edit()'s own editor on a terminal: the lines, the cursor, and the
-    region of the screen it draws -- a band of WHAT and the keys, then the
-    text -- redrawn in place from its top."""
+    """edit()'s own editor on a terminal, full screen in Frame(): INFO on
+    top rendered as Markdown at the window's width and scrolled on its own,
+    then a divider, a band of WHAT and the keys, and the text below it."""
 
-    def __init__(self, what: str, keep_dir: str, text: str, images: Sequence[str], stdin: TextIO,
+    def __init__(self, what: str, keep_dir: str, text: str, images: Sequence[str], info: str, stdin: TextIO,
                  stdout: TextIO) -> None:
-        self.what, self.keep_dir, self.out = what, keep_dir, stdout
+        self.what, self.keep_dir, self.info, self.out = what, keep_dir, info, stdout
         self.fd = stdin.fileno()
         self.lines = text.split("\n")
         self.row, self.col = len(self.lines) - 1, len(self.lines[-1])
@@ -1604,9 +1663,10 @@ class _Editor:
         self.command: str | None = None     # vi: the command typed after ':', None outside one
         self.seq = ""               # an escape sequence coming in
         self.paste: str | None = None   # a paste coming in, None outside one
-        self.at = 0                 # the region's row the cursor is on
-        self.end = 0                # the region's last row drawn
         self.top = 0                # the first of the text's rows shown
+        self.info_top = 0           # the first of info's rendered rows shown
+        self.info_room = 0          # the rows given to info on the last draw
+        self._info_cache: tuple[int, tuple[str, ...]] = (-1, ())
 
     def run(self) -> Edited | None:
         saved = termios.tcgetattr(self.fd)
@@ -1617,12 +1677,26 @@ class _Editor:
         termios.tcsetattr(self.fd, termios.TCSANOW, mode)
         decode = codecs.getincrementaldecoder("utf-8")("replace").decode
         os.makedirs(self.keep_dir, exist_ok=True)
-        self._write("\r\n" + PASTE_ON + osc7(self.keep_dir))
+        resized = [False]
+        old_winch = None
+        if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGWINCH"):
+            def on_winch(_sig: int, _frame: object) -> None:
+                resized[0] = True
+            old_winch = signal.signal(signal.SIGWINCH, on_winch)
+        frame = Frame(self.out)
+        frame.__enter__()
+        frame.clear()
+        self._write(PASTE_ON + osc7(self.keep_dir))
         outcome: Outcome | None = None
         try:
             self._draw()
             while outcome is None:
-                chunk = self._read()
+                if resized[0]:
+                    resized[0] = False
+                    self._draw()
+                chunk = self._read(resized)
+                if chunk is None:
+                    continue
                 if not chunk:
                     raise EOFError("terminal input closed")
                 for ch in decode(chunk):
@@ -1636,26 +1710,34 @@ class _Editor:
                     self.seq = ""               # a control string that stopped coming: dropped as far as it came
                 if outcome is None and self.paste is None and not self.seq:
                     self._draw()
-            done = _finished("\n".join(self.lines), self.images) if outcome == "save" else None
-            self._draw(f"{self.what}: " + (f"saved, {len(done.text.split(chr(10)))} line(s), {len(done.images)} "
-                                           "image(s)" if done is not None else "thrown away"))
-            return done
+            return _finished("\n".join(self.lines), self.images) if outcome == "save" else None
         finally:
-            down = self.end - self.at
-            self._write((f"\x1b[{down}B" if down else "") + "\r\n" + osc7(os.getcwd()) + PASTE_OFF)
+            frame.leave()
+            self._write(osc7(os.getcwd()) + PASTE_OFF)
+            if old_winch is not None:
+                signal.signal(signal.SIGWINCH, old_winch)
             termios.tcsetattr(self.fd, termios.TCSADRAIN, saved)
 
     def _write(self, s: str) -> None:
         self.out.write(s)
         self.out.flush()
 
-    def _read(self) -> bytes:
-        """The next input: what a question to the terminal left typed ahead first."""
+    def _read(self, resized: list[bool]) -> bytes | None:
+        """The next input: what a question to the terminal left typed ahead first.
+        None when the window resized while waiting."""
         if TYPED_AHEAD:
             got = bytes(TYPED_AHEAD)
             TYPED_AHEAD.clear()
             return recorded(got)
-        return recorded(os.read(self.fd, 65536))
+        while True:
+            if resized[0]:
+                return None
+            try:
+                ready = select.select([self.fd], [], [], 0.1)[0]
+            except InterruptedError:
+                continue
+            if ready:
+                return recorded(os.read(self.fd, 65536))
 
     def _ready(self, wait: float) -> bool:
         return bool(TYPED_AHEAD) or bool(select.select([self.fd], [], [], wait)[0])
@@ -1668,16 +1750,49 @@ class _Editor:
             return 80, 24
         return (size.columns if size.columns >= 10 else 80), (size.lines if size.lines >= 4 else 24)
 
-    def _draw(self, final: str = "") -> None:
-        """The region redrawn from its top: the band (FINAL alone, when
-        given), then as many of the text's rows as the window holds around
-        the cursor; the cursor put where it edits."""
+    def _info_lines(self, width: int) -> tuple[str, ...]:
+        """INFO rendered at the window's WIDTH (render), each row at most WIDTH
+        cells so no unsplit token wraps a physical row and shifts the cursor."""
+        if not self.info.strip():
+            return ()
+        if self._info_cache[0] != width:
+            self._info_cache = (width, _screen_lines(self.info.strip("\n"), width, markdown=True, style=True))
+        return self._info_cache[1]
+
+    def _scroll_info(self, delta: int) -> None:
+        """Move the upper INFO pane by DELTA rows; clamped on the next draw."""
+        self.info_top = max(0, self.info_top + delta)
+
+    def _draw(self) -> None:
+        """The whole window redrawn in place: INFO (when given) on top with its
+        divider, then the band, then as many of the text's rows as the rest
+        holds around the cursor; the cursor put where it edits."""
         columns, rows = self._size()
         width = columns - 1                     # never the last column: no terminal wraps a row on its own
-        band = [paint(cut(final, width), "dim")] if final else [
+        band = [
             paint(cut(self.what, width), "bold"), paint(cut(EDIT_VI_HINT if self.vi else EDIT_HINT, width), "dim"),
             *([cut(":" + self.command, width)] if self.command is not None else
               [cut(self.said, width)] if self.said else ())]
+        info_lines = self._info_lines(width)
+        top_rows: list[str] = []
+        if info_lines and rows - len(band) - 1 >= 2:
+            avail = rows - len(band) - 1
+            reserve = min(max(EDIT_MIN_ROWS, avail // 3), avail - 1)
+            info_room = min(len(info_lines), avail - reserve)
+            text_room = avail - info_room
+            self.info_room = info_room
+            self.info_top = min(max(self.info_top, 0), max(0, len(info_lines) - info_room))
+            if len(info_lines) > info_room:
+                label = (f" {self.info_top + 1}-{self.info_top + info_room}/{len(info_lines)}"
+                         " · Ctrl+U/D or Shift+↑/↓ scrolls ")
+                fill = max(0, width - cells(label) - 3)
+                divider = paint(cut("───" + label + "─" * fill, width), "dim")
+            else:
+                divider = paint("─" * width, "dim")
+            top_rows = [*info_lines[self.info_top:self.info_top + info_room], divider]
+        else:
+            self.info_room = 0
+            text_room = max(1, rows - len(band))
         shown: list[tuple[int, int, int]] = []  # the text's rows: its line, first character, the one after its last
         cur, col = 0, 0
         for i, line in enumerate(self.lines):
@@ -1685,14 +1800,12 @@ class _Editor:
                 if i == self.row and start <= self.col and (self.col < stop or stop == len(line)):
                     cur, col = len(shown), cells(line[start:self.col])
                 shown.append((i, start, stop))
-        room = max(1, rows - 1 - len(band))
-        self.top = min(max(self.top, cur - room + 1), cur, max(0, len(shown) - room))
-        out = band + [self.lines[i][a:b] for i, a, b in shown[self.top:self.top + room]]
-        target = len(band) + cur - self.top
-        up = len(out) - 1 - target
-        self._write("\r" + (f"\x1b[{self.at}A" if self.at else "") + "\x1b[J" + "\r\n".join(out)
-                    + (f"\x1b[{up}A" if up else "") + "\r" + (f"\x1b[{col}C" if col else ""))
-        self.at, self.end = target, len(out) - 1
+        self.top = min(max(self.top, cur - text_room + 1), cur, max(0, len(shown) - text_room))
+        out = top_rows + band + [self.lines[i][a:b] for i, a, b in shown[self.top:self.top + text_room]]
+        target_row = len(top_rows) + len(band) + (cur - self.top) + 1
+        target_col = col + 1
+        body = "\r\n".join(ln + "\x1b[K" for ln in out)
+        self._write(f"\x1b[H{body}\x1b[J\x1b[{target_row};{target_col}H")
 
     def _feed(self, ch: str) -> Outcome | None:
         """CH, the next character of input: an escape sequence's, a paste's, or a key.
@@ -1738,7 +1851,11 @@ class _Editor:
             return "save"
         if self.command is not None:
             return self._command_key(key)
-        if key in ("←", "→", "↑", "↓", KEY_HOME, KEY_END, KEY_PGUP, KEY_PGDN, KEY_DELETE):
+        if key in ("info_up", "info_down", "info_pgup", "info_pgdn", "\x15", "\x04", "\x02", "\x06"):
+            half, page = max(1, self.info_room // 2), max(1, self.info_room - 1)
+            self._scroll_info({"info_up": -1, "info_down": 1, "\x15": -half, "\x04": half,
+                               "info_pgup": -page, "info_pgdn": page, "\x02": -page, "\x06": page}[key])
+        elif key in ("←", "→", "↑", "↓", KEY_HOME, KEY_END, KEY_PGUP, KEY_PGDN, KEY_DELETE):
             self._move(key)
         elif self.vi:
             return self._vi_key(key)
@@ -2036,7 +2153,8 @@ BOLD: Final = re.compile(r"\*\*(?=\S)(.+?)(?<=\S)\*\*")
 ITALIC: Final = re.compile(r"(?<![*\w])\*(?=[^\s*])(.+?)(?<=[^\s*])\*(?![*\w])")
 FENCE: Final = re.compile(r"^(\s*)```")
 TABLE_RULE: Final = re.compile(r"^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$")
-HEADING: Final = re.compile(r"^(#{1,6})\s+(.*)$")
+HEADING: Final = re.compile(r"^ {0,3}(#{1,6})\s+(.*)$")
+SECTION_INDENT: Final = "  "                                   # body under a heading is indented under its title
 QUOTE: Final = re.compile(r"^\s*>\s?(.*)$")
 ITEM: Final = re.compile(r"^(\s*)([-*+]|\d+[.)])\s+(.*)$")
 BAR: Final = "▏"                                               # a fenced block's rows stand behind it
@@ -2169,28 +2287,24 @@ def _wrap(text: str, width: int, first: str = "", rest: str | None = None, split
 
 
 def _table(rows: Sequence[Sequence[str]], width: int, style: bool) -> list[str]:
-    """ROWS, the first the header, drawn with box characters in at most
-    WIDTH cells: the widest column narrowed, and its cells wrapped, until it fits."""
+    """ROWS, the first the header, drawn with thin lines (no outer box) in at
+    most WIDTH cells: the widest column narrowed, and its cells wrapped, until
+    it fits."""
     n = max(len(r) for r in rows)
     shown = [[_inline(c, style) for c in [*r, *[""] * (n - len(r))]] for r in rows]
     if style:
-        shown[0] = [_styled(c, "bold") if c else c for c in shown[0]]
+        shown[0] = [_styled(c.replace("\x1b[22m", "\x1b[1m"), "bold") if c else c for c in shown[0]]
     cols = [max(max(cells(r[k]) for r in shown), 1) for k in range(n)]
-    while sum(cols) + 3 * n + 1 > width and max(cols) > 1:
+    while sum(cols) + 3 * n - 1 > width and max(cols) > 1:
         cols[cols.index(max(cols))] -= 1
-
-    def rule(left: str, mid: str, right: str) -> str:
-        return left + mid.join("─" * (w + 2) for w in cols) + right
-
-    out = [rule("┌", "┬", "┐")]
+    out: list[str] = []
     for k, r in enumerate(shown):
         wrapped = [_wrap(c, cols[j], split=True) for j, c in enumerate(r)]
         for line in range(max(len(w) for w in wrapped)):
             parts = [w[line] if line < len(w) else "" for w in wrapped]
-            out.append("│ " + " │ ".join(p + " " * (cols[j] - cells(p)) for j, p in enumerate(parts)) + " │")
+            out.append((" " + " │ ".join(p + " " * (cols[j] - cells(p)) for j, p in enumerate(parts))).rstrip())
         if k == 0 and len(shown) > 1:
-            out.append(rule("├", "┼", "┤"))
-    out.append(rule("└", "┴", "┘"))
+            out.append("┼".join("─" * (w + 2) for w in cols))
     return out
 
 
@@ -2204,62 +2318,449 @@ def _cells_of(line: str) -> list[str]:
 
 def render(text: str, width: int, style: bool = True) -> Rendered:
     """TEXT in the house's Markdown as terminal lines of at most WIDTH
-    cells (the caller passes min(its columns, 100)); STYLE false
-    (stdout.isatty() is the caller's test) gives the same lines without
-    escape codes, emphasis as written. Each source line stays a line of
-    its own: wrapped at words, a word wider than the room alone, never
-    split; an indented line keeps its indent on every row. `# h` is bold
-    and underlined, `## h` bold (their #s kept in a pipe); `- item` and
-    `1. item` wrap under their text; `> text` is drawn in the one-sided box,
-    `| ` on every row; a Markdown table is drawn with box characters, its
-    header bold, the widest column wrapped inside its cells when too wide;
-    a fenced block is kept as written under a dim ▏, never wrapped, a row
-    too wide cut with …, and listed in .blocks."""
+    cells (the caller passes min(its columns, 100), or the window's width);
+    STYLE false (stdout.isatty() is the caller's test) gives the same lines
+    without escape codes, emphasis as written. Each source line stays a line
+    of its own: wrapped at words, a word wider than the room alone, never
+    split; an indented line keeps its indent on every row. `# h` is bold and
+    underlined, `## h` (and deeper) bold, without their `#`s when styled
+    (kept in a pipe), and everything belonging to a heading is indented under
+    it; `- item` and `1. item` hang their later lines under the first line's
+    text; `code` stays plain as written (no grey box, no added spaces);
+    `> text` is drawn in the one-sided box (`| ` on every row); a Markdown
+    table is drawn with thin lines (no outer box, header bold, the widest
+    column wrapped inside its cells when too wide); a fenced block is kept as
+    written behind a dim ▏, never wrapped, a row too wide cut with …, and
+    listed in .blocks."""
     width = max(width, 1)
     lines: list[str] = []
     blocks: list[Block] = []
     src = text.expandtabs(4).split("\n")
+    section = ""
     k = 0
     while k < len(src):
         line = src[k]
         fence = FENCE.match(line)
         if fence:
             indent = fence.group(1)
+            lead = section + indent
             j = k + 1
             body: list[str] = []
             while j < len(src) and not src[j].strip().startswith("```"):
                 body.append(src[j][len(indent):] if src[j].startswith(indent) else src[j].lstrip())
                 j += 1
-            room = max(width - cells(indent) - 2, 1)
+            room = max(width - cells(lead) - 2, 1)
             bar = _styled(BAR, "dim") if style else BAR
-            blocks.append(Block(len(lines), cells(indent) + 2, min(max((cells(b) for b in body), default=0), room),
+            blocks.append(Block(len(lines), cells(lead) + 2, min(max((cells(b) for b in body), default=0), room),
                                 len(body), "\n".join(body)))
-            lines.extend(f"{indent}{bar} {cut(b, room)}".rstrip() for b in body)
+            lines.extend(f"{lead}{bar} {cut(b, room)}".rstrip() for b in body)
             k = j + 1
             continue
         if line.lstrip().startswith("|") and k + 1 < len(src) and TABLE_RULE.match(src[k + 1]):
+            indent = line[:len(line) - len(line.lstrip())]
+            lead = section + indent
             rows = [_cells_of(line)]
             k += 2
             while k < len(src) and src[k].lstrip().startswith("|"):
                 rows.append(_cells_of(src[k]))
                 k += 1
-            lines.extend(_table(rows, width, style))
+            lines.extend((lead + r).rstrip() for r in _table(rows, max(width - cells(lead), 1), style))
             continue
         k += 1
         heading, quote, item = HEADING.match(line), QUOTE.match(line), ITEM.match(line)
         if not line.strip():
             lines.append("")
-        elif heading and style:
-            words = _styled(_inline(heading.group(2), style), "bold")
-            lines.extend(_wrap(_styled(words, "underline") if len(heading.group(1)) == 1 else words, width))
+        elif heading:
+            section = SECTION_INDENT
+            if style:
+                inner = _inline(heading.group(2), style).replace("\x1b[22m", "\x1b[1m")
+                words = _styled(inner, "bold")
+                lines.extend(_wrap(_styled(words, "underline") if len(heading.group(1)) == 1 else words, width))
+            else:
+                lines.extend(_wrap(f"{heading.group(1)} {heading.group(2)}", width))
         elif quote:
-            lines.extend(_wrap(_inline(quote.group(1), style), width, "| ", "| "))
+            lines.extend(_wrap(_inline(quote.group(1), style), width, f"{section}| ", f"{section}| "))
         elif item:
-            lines.extend(_wrap(_inline(item.group(3), style), width, f"{item.group(1)}{item.group(2)} "))
+            lines.extend(_wrap(_inline(item.group(3), style), width, f"{section}{item.group(1)}{item.group(2)} "))
         else:
             indent = line[:len(line) - len(line.lstrip())]
-            lines.extend(_wrap(_inline(line.strip(), style), width, indent))
+            lines.extend(_wrap(_inline(line.strip(), style), width, section + indent))
     return Rendered(tuple(lines), tuple(blocks))
+
+
+def _screen_lines(text: str, width: int, markdown: bool = True, style: bool = True) -> tuple[str, ...]:
+    """TEXT rendered for a screen WIDTH cells wide (render when MARKDOWN,
+    else wrap), every row at most WIDTH cells so no unsplit token wraps a
+    physical row."""
+    raw = render(text, width, style=style).lines if markdown else wrap(text, width)
+    rows: list[str] = []
+    for ln in raw:
+        rows.extend(_carry(_chop(ln, width)) if cells(ln) > width else (ln,))
+    return tuple(rows)
+
+
+# -------------------------------------------------------------------------
+# full-screen viewer: view()
+# -------------------------------------------------------------------------
+
+VIEW_HINT: Final = "↑↓/jk scroll · Space/b page · g/G top/end · / search · n/N next · q quit"
+CURSOR_HIDE: Final = "\x1b[?25l"
+CURSOR_SHOW: Final = "\x1b[?25h"
+
+
+def _search_pattern(query: str) -> re.Pattern[str]:
+    """Case-insensitive regex for QUERY; an invalid regex falls back to a literal match."""
+    try:
+        return re.compile(query, re.IGNORECASE)
+    except re.error:
+        return re.compile(re.escape(query), re.IGNORECASE)
+
+
+def _highlight(line: str, pattern: re.Pattern[str]) -> str:
+    """LINE with every match of PATTERN in its visible text marked in reverse
+    video, its existing SGR codes kept intact."""
+    raw = plain(line)
+    spans = [(m.start(), m.end()) for m in pattern.finditer(raw) if m.end() > m.start()]
+    if not spans:
+        return line
+    out: list[str] = []
+    raw_i, mi, in_hl = 0, 0, False
+    for m in TOKEN.finditer(line):
+        tok = m.group(0)
+        if tok.startswith("\x1b"):
+            out.append(tok)
+            if in_hl and tok in ("\x1b[0m", "\x1b[m", "\x1b[27m"):
+                out.append("\x1b[7m")
+            continue
+        while mi < len(spans) and spans[mi][1] <= raw_i:
+            mi += 1
+        want = mi < len(spans) and spans[mi][0] <= raw_i < spans[mi][1]
+        if want and not in_hl:
+            out.append("\x1b[7m")
+            in_hl = True
+        elif not want and in_hl:
+            out.append("\x1b[27m")
+            in_hl = False
+        out.append(tok)
+        raw_i += 1
+        if in_hl and raw_i >= spans[mi][1]:
+            out.append("\x1b[27m")
+            in_hl = False
+    if in_hl:
+        out.append("\x1b[27m")
+    return "".join(out)
+
+
+def view(text: str, title: str = "", *, markdown: bool = True,
+         stdin: TextIO | None = None, stdout: TextIO | None = None) -> None:
+    """TEXT shown full screen in Frame() (the screen before it back on exit),
+    drawn with render() when MARKDOWN (the same Markdown drawing the walk and
+    edit()'s info= use), else literal with wrap(). Keys follow less: ↑/↓ or
+    j/k/Enter/y scroll a line, Space/f/PgDn and b/PgUp a page, d/Ctrl-D and
+    u/Ctrl-U half a page, g/</Home and G/>/End top and bottom, / and ? search
+    ignoring case (n/N next and previous match, empty Enter repeats, Esc
+    cancels), q or Q quits, Ctrl-C raises KeyboardInterrupt. Window resizes
+    re-render at the new width. When STDIN or STDOUT is no terminal, the
+    rendered lines are printed to STDOUT (styled when STDOUT is a terminal)."""
+    src = sys.stdin if stdin is None else stdin
+    out = sys.stdout if stdout is None else stdout
+    if not (src.isatty() and out.isatty()):
+        style = out.isatty()
+        width = 100
+        if style:
+            try:
+                cols = os.get_terminal_size(out.fileno()).columns
+                width = cols - 1 if cols >= 10 else 80
+            except (OSError, ValueError):
+                width = 80
+        lines = _screen_lines(text.strip("\n"), width, markdown=markdown, style=style)
+        if lines:
+            out.write("\n".join(lines) + "\n")
+            out.flush()
+        return
+    _Viewer(text, title, markdown, src, out).run()
+
+
+class _Viewer:
+    """view() on a terminal: full screen in Frame(), scrolling and
+    case-insensitive search with less's keys."""
+
+    def __init__(self, text: str, title: str, markdown: bool, stdin: TextIO, stdout: TextIO) -> None:
+        self.text, self.title, self.markdown, self.out = text.strip("\n"), title, markdown, stdout
+        self.fd = stdin.fileno()
+        self.top = 0
+        self.seq = ""
+        self.searching: str | None = None          # "/" or "?" while typing a pattern, else None
+        self.draft = ""
+        self.query = ""
+        self.pattern: re.Pattern[str] | None = None
+        self.search_dir = 1
+        self.match_row: int | None = None
+        self.match_top = -1
+        self.note = ""
+        self._cache: tuple[int, tuple[str, ...]] = (-1, ())
+        self._match_cache: tuple[int, str, tuple[int, ...]] = (-1, "", ())
+
+    def run(self) -> None:
+        saved = termios.tcgetattr(self.fd)
+        mode = termios.tcgetattr(self.fd)
+        mode[0] &= ~(termios.ICRNL | termios.IXON)
+        mode[3] &= ~(termios.ECHO | termios.ICANON | termios.IEXTEN | termios.ISIG)
+        mode[6][termios.VMIN], mode[6][termios.VTIME] = 1, 0
+        termios.tcsetattr(self.fd, termios.TCSANOW, mode)
+        decode = codecs.getincrementaldecoder("utf-8")("replace").decode
+        resized = [False]
+        old_winch = None
+        if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGWINCH"):
+            def on_winch(_sig: int, _frame: object) -> None:
+                resized[0] = True
+            old_winch = signal.signal(signal.SIGWINCH, on_winch)
+        frame = Frame(self.out)
+        frame.__enter__()
+        frame.clear()
+        done = False
+        try:
+            self._draw()
+            while not done:
+                if resized[0]:
+                    resized[0] = False
+                    self._draw()
+                chunk = self._read(resized)
+                if chunk is None:
+                    continue
+                if not chunk:
+                    raise EOFError("terminal input closed")
+                for ch in decode(chunk):
+                    done = self._feed(ch)
+                    if done:
+                        break
+                if not done and self.seq == "\x1b" and not self._ready(ESC_WAIT):
+                    self.seq = ""
+                    done = self._key(KEY_ESC)
+                if not done and string_opens(self.seq) and not self._ready(ANSWER_WAIT):
+                    self.seq = ""
+                if not done and not self.seq:
+                    self._draw()
+        finally:
+            self._write(CURSOR_SHOW)
+            frame.leave()
+            if old_winch is not None:
+                signal.signal(signal.SIGWINCH, old_winch)
+            termios.tcsetattr(self.fd, termios.TCSADRAIN, saved)
+
+    def _write(self, s: str) -> None:
+        self.out.write(s)
+        self.out.flush()
+
+    def _read(self, resized: list[bool]) -> bytes | None:
+        if TYPED_AHEAD:
+            got = bytes(TYPED_AHEAD)
+            TYPED_AHEAD.clear()
+            return recorded(got)
+        while True:
+            if resized[0]:
+                return None
+            try:
+                ready = select.select([self.fd], [], [], 0.1)[0]
+            except InterruptedError:
+                continue
+            if ready:
+                return recorded(os.read(self.fd, 65536))
+
+    def _ready(self, wait: float) -> bool:
+        return bool(TYPED_AHEAD) or bool(select.select([self.fd], [], [], wait)[0])
+
+    def _size(self) -> tuple[int, int]:
+        try:
+            size = os.get_terminal_size(self.out.fileno())
+        except (OSError, ValueError):
+            return 80, 24
+        return (size.columns if size.columns >= 10 else 80), (size.lines if size.lines >= 4 else 24)
+
+    def _lines(self, width: int) -> tuple[str, ...]:
+        if self._cache[0] != width:
+            self._cache = (width, _screen_lines(self.text, width, markdown=self.markdown, style=True))
+        return self._cache[1]
+
+    def _matches(self, width: int) -> tuple[int, ...]:
+        if self.pattern is None:
+            return ()
+        if self._match_cache[0] != width or self._match_cache[1] != self.query:
+            lines = self._lines(width)
+            pat = self.pattern
+            found = tuple(i for i, ln in enumerate(lines) if pat.search(plain(ln)))
+            self._match_cache = (width, self.query, found)
+        return self._match_cache[2]
+
+    def _draw(self) -> None:
+        columns, rows = self._size()
+        width = columns - 1
+        page = max(1, rows - 1)
+        lines = self._lines(width)
+        max_top = max(0, len(lines) - page)
+        self.top = min(max(self.top, 0), max_top)
+        visible = list(lines[self.top:self.top + page])
+        if self.pattern is not None:
+            visible = [_highlight(ln, self.pattern) for ln in visible]
+        visible.extend("" for _ in range(page - len(visible)))
+        if self.searching is not None:
+            prompt = self.searching + self.draft
+            while cells(prompt) > width:
+                prompt = prompt[1:]
+            bar = prompt
+            tail = f"\x1b[{rows};{cells(bar) + 1}H{CURSOR_SHOW}"
+        else:
+            if not lines:
+                pos = "empty"
+            elif len(lines) <= page:
+                pos = f"1-{len(lines)}/{len(lines)} (ALL)"
+            else:
+                end_line = min(self.top + page, len(lines))
+                pct = "END" if end_line >= len(lines) else f"{end_line * 100 // len(lines)}%"
+                pos = f"{self.top + 1}-{end_line}/{len(lines)} ({pct})"
+            left = " · ".join(p for p in (self.title, pos, self.note) if p)
+            text = f"{left} · {VIEW_HINT}" if cells(left) + 3 + cells(VIEW_HINT) <= width else left
+            bar_text = cut(text, width)
+            bar = f"\x1b[7m{bar_text}{' ' * max(0, width - cells(bar_text))}\x1b[27m"
+            tail = CURSOR_HIDE
+        body = "\r\n".join(ln + "\x1b[K" for ln in (*visible, bar))
+        self._write(f"\x1b[H{body}\x1b[J{tail}")
+
+    def _feed(self, ch: str) -> bool:
+        if self.seq:
+            string = string_opens(self.seq + ch)
+            if string and ch == "\x03":
+                self.seq = ""
+                return self._key(ch)
+            self.seq += ch
+            if not (string_done(self.seq) if string else _escape_done(self.seq)):
+                return False
+            seq, self.seq = self.seq, ""
+            if string:
+                return False
+            if len(seq) == 2:
+                return self._key(KEY_ESC) or self._key(seq[1])
+            return self._key(EDIT_SEQUENCES.get(seq, ""))
+        if ch == "\x1b":
+            self.seq = ch
+            return False
+        return self._key(ch)
+
+    def _key(self, key: str) -> bool:
+        if not key:
+            return False
+        if key == "\x03":
+            raise KeyboardInterrupt
+        if self.searching is not None:
+            self._search_key(key)
+            return False
+        columns, rows = self._size()
+        width, page = columns - 1, max(1, rows - 1)
+        lines = self._lines(width)
+        max_top = max(0, len(lines) - page)
+        step_page = max(1, page - 1)
+        half = max(1, page // 2)
+        self.note = ""
+        if key in ("q", "Q"):
+            return True
+        if key in ("j", "↓", "\r", "\n", "e", "\x05", "\x0e"):
+            self.top = min(self.top + 1, max_top)
+        elif key in ("k", "↑", "y", "\x19", "\x10"):
+            self.top = max(self.top - 1, 0)
+        elif key in (" ", "f", "\x06", KEY_PGDN):
+            self.top = min(self.top + step_page, max_top)
+        elif key in ("b", "\x02", KEY_PGUP):
+            self.top = max(self.top - step_page, 0)
+        elif key in ("d", "\x04"):
+            self.top = min(self.top + half, max_top)
+        elif key in ("u", "\x15"):
+            self.top = max(self.top - half, 0)
+        elif key in ("g", "<", KEY_HOME):
+            self.top = 0
+        elif key in ("G", ">", KEY_END):
+            self.top = max_top
+        elif key in ("/", "?"):
+            self.searching = key
+            self.draft = ""
+        elif key == "n":
+            self._jump(self.search_dir, from_current=False)
+        elif key == "N":
+            self._jump(-self.search_dir, from_current=False)
+        elif key == KEY_ESC:
+            self.pattern = None
+            self.match_row = None
+        return False
+
+    def _search_key(self, key: str) -> None:
+        assert self.searching is not None
+        if key == KEY_ESC or (key in ("\x7f", "\x08") and not self.draft):
+            self.searching = None
+            self.draft = ""
+        elif key in ("\r", "\n"):
+            direction = 1 if self.searching == "/" else -1
+            self.searching = None
+            query = self.draft
+            self.draft = ""
+            if query:
+                self.query = query
+                self.pattern = _search_pattern(query)
+                self.search_dir = direction
+                self.match_row = None
+                self._jump(direction, from_current=True)
+            elif self.pattern is not None:
+                self.search_dir = direction
+                self._jump(direction, from_current=False)
+            else:
+                self.note = ""
+        elif key in ("\x7f", "\x08"):
+            self.draft = self.draft[:-1]
+        elif key == "\x15":
+            self.draft = ""
+        elif len(key) == 1 and key >= " ":
+            self.draft += key
+
+    def _jump(self, direction: int, from_current: bool) -> None:
+        if self.pattern is None:
+            self.note = "no previous search"
+            return
+        columns, rows = self._size()
+        width, page = columns - 1, max(1, rows - 1)
+        lines = self._lines(width)
+        max_top = max(0, len(lines) - page)
+        matches = self._matches(width)
+        if not matches:
+            self.match_row = None
+            self.note = f"not found: {self.query}"
+            return
+        wrapped = False
+        if from_current:
+            if direction > 0:
+                target = next((r for r in matches if r >= self.top), None)
+                if target is None:
+                    target, wrapped = matches[0], True
+            else:
+                target = next((r for r in reversed(matches) if r <= self.top + page - 1), None)
+                if target is None:
+                    target, wrapped = matches[-1], True
+        else:
+            if self.match_row is not None and self.top == self.match_top:
+                anchor = self.match_row
+            else:
+                anchor = self.top if direction > 0 else self.top + page - 1
+            if direction > 0:
+                target = next((r for r in matches if r > anchor), None)
+                if target is None:
+                    target, wrapped = matches[0], True
+            else:
+                target = next((r for r in reversed(matches) if r < anchor), None)
+                if target is None:
+                    target, wrapped = matches[-1], True
+        self.match_row = target
+        self.top = min(target, max_top)
+        self.match_top = self.top
+        idx = matches.index(target) + 1
+        prefix = "/" if self.search_dir > 0 else "?"
+        self.note = f"{prefix}{self.query} {idx}/{len(matches)}" + (" (wrapped)" if wrapped else "")
 
 
 def wrap(text: str, width: int) -> list[str]:
@@ -2316,7 +2817,7 @@ DOUBLE_HEIGHT: Final = "\x1b#3double height: two rows tall here?\n\x1b#4double h
 
 USAGE: Final = f"usage: {NAME}.py [-h] [--version] [--run-tests [<filter> | --list | --titles <FILE>]]\n" \
                     "                  [kind | show <PNG> | widen <COLUMNS> | busy <SECONDS> | sample |\n" \
-                    "                  edit [<EDITOR>] | record <FIXTURE>]"
+                    "                  view [<FILE>] | edit [<EDITOR>] | record <FIXTURE>]"
 CATALOGUE: Final[Sequence[tuple[str, str, str]]] = (     # what a tool can call: its call, what it gives, its demo
     ("detect()", "the terminal (iTerm2, ShellFish, other), directly or in tmux", "kind"),
     ("Terminal.draws()", "whether an image is drawn here", "kind"),
@@ -2337,6 +2838,7 @@ CATALOGUE: Final[Sequence[tuple[str, str, str]]] = (     # what a tool can call:
     ("image_from(text, dir)", "a pasted image (a path, base64) as a file, else None", ""),
     ("show(term, png, ...)", "a PNG drawn at a place on the screen", "show <PNG>"),
     ("clear_images(term)", "every picture show() drew taken off the screen", ""),
+    ("view(text, title)", "Markdown or text full screen: scroll, search, q", "view"),
     ("edit(what, keep_dir)", "free text: arrows across lines, vi keys, images pasted", "edit"),
 )
 
@@ -2362,6 +2864,8 @@ from a shell it shows what it finds:
   busy <SECONDS>    the busy line with its scanner for that long, then its result
   sample        the paints, the tags, the levels mark() draws here, and one of everything
                 render() draws, to check this terminal by eye
+  view [<FILE>]     view a Markdown file (or the sample) full screen: scroll,
+                search, q
   edit [<EDITOR>]   write a text, images pasted in -- in EDITOR ('vim') when
                 given -- then print it and its images' files
   record <FIXTURE>  edit, its input recorded into FIXTURE for --run-tests to
@@ -2482,6 +2986,17 @@ def main(argv: Sequence[str]) -> int:
         print("\n".join(render(SAMPLE, min(shutil.get_terminal_size().columns, 100), style).lines))
         if style:
             print(DOUBLE_HEIGHT)
+        return 0
+    if args[0] == "view" and len(args) <= 2:
+        if len(args) == 2:
+            try:
+                with open(args[1], encoding="utf-8", errors="replace") as fh:
+                    text = fh.read()
+            except OSError as e:
+                raise Err("011", f"{args[1]}: {e.strerror}") from e
+            view(text, os.path.basename(args[1]))
+        else:
+            view(SAMPLE, "sample")
         return 0
     if args[0] == "edit" and len(args) <= 2:
         keep = tempfile.mkdtemp(prefix=f"{NAME}-edit.")
@@ -3247,6 +3762,130 @@ def t_drop_pending(t: T) -> None:
 PICTURE_ANSWER: Final = b"\x1b_Gi=0;OK\x1b\\"     # iTerm2's answer to a picture, the real case
 
 
+def t_prompt_space(t: T) -> None:
+    # py/my-ai's walk: '[space] next page' while lines are left, v its pager; without the label space is v
+    def drawn(keys: Sequence[str], labels: Mapping[str, str], chosen: str = "") -> str:
+        out = io.StringIO()
+        Prompt(keys, labels, stdout=out, width=80, chosen=chosen).draw()
+        return out.getvalue()
+
+    page = {" ": "next page"}
+    t.check("a caller's space beside v: drawn by its name, v without its (space)",
+            drawn(("o", "v", " "), page) == "[o]k [v]iew [space] next page: ", repr(drawn(("o", "v", " "), page)))
+    t.check("no label for space: v's second key", drawn(("o", "v"), {}) == "[o]k [v]iew (space): ",
+            repr(drawn(("o", "v"), {})))
+    t.check("chosen: its name green", drawn((" ",), page, " ") == f"[{paint('space', 'green')}] next page: ",
+            repr(drawn((" ",), page, " ")))
+    t.check("in a group: its name", drawn((" ", "→"), {" ": "next", "→": "next"}) == "[space →] next: ",
+            repr(drawn((" ", "→"), {" ": "next", "→": "next"})))
+    own, view = (Prompt(keys, labels, io.StringIO(" \n"), io.StringIO()).read()
+                 for keys, labels in ((("v", " "), page), (("v",), {})))
+    t.check("space returned as itself with a label, as v without", (own, view) == (" ", "v"), repr((own, view)))
+    try:
+        Prompt(("v", " "))
+        t.check("space offered without a label refused", False)
+    except ValueError:
+        pass
+
+
+def t_prompt_fresh(t: T) -> None:
+    # py/my-ai's walk: a key typed while a question is drawn must not answer it
+    fake = FakeTerminal({})
+
+    def mode() -> list[Any]:
+        """The terminal's mode, but for PENDIN: the kernel's own note that a key still waits unread."""
+        now = termios.tcgetattr(fake.slave)
+        return [*now[:3], now[3] & ~termios.PENDIN, *now[4:]]
+
+    before = mode()
+    stdin, stdout = fake.streams()
+    drain = termios.tcdrain
+    order: list[str] = []
+
+    class Typing(Prompt):
+        """Keys come while the line is drawn (n), and once what was typed is dropped (o)."""
+
+        def draw(self) -> None:
+            super().draw()
+            order.append("draw")
+            os.write(fake.master, b"n")
+            time.sleep(0.05)
+
+        def discard(self) -> None:
+            order.append("discard")
+            super().discard()
+            os.write(fake.master, b"o")
+
+    def drained(fd: int) -> None:
+        order.append("drain")
+        drain(fd)
+
+    def refuses(error: Exception) -> Callable[[int], None]:
+        def call(_fd: int) -> None:
+            raise error
+        return call
+
+    def ended(p: Prompt) -> str:
+        """How P's fresh read ends: the key it returns, or the exception's name."""
+        try:
+            return repr(p.read(wait=1, fresh=True))
+        except (EOFError, OSError, termios.error) as e:
+            return type(e).__name__
+
+    try:
+        termios.tcdrain = drained
+        p = Typing(("y", "n", "o"), None, stdin, stdout)
+        TYPED_AHEAD[:] = b"y"                       # each of the three places a key typed before waits in
+        p.pending.extend(b"\x1b[")
+        os.write(fake.master, b"y")
+        key, steps = p.read(wait=1, fresh=True), list(order)
+        order.clear()
+        kept = p.read(wait=1), list(order)          # not asked for: the key typed during draw() counts
+        termios.tcflush(fake.slave, termios.TCIFLUSH)
+        refused: list[str] = []
+        for error in (termios.error(5, "Input/output error"), OSError(5, "Input/output error")):
+            termios.tcdrain = refuses(error)
+            refused.append(ended(p))
+        termios.tcdrain = drain
+
+        class Refused(Typing):
+            def discard(self) -> None:
+                raise termios.error(5, "Input/output error")
+        refused.append(ended(Refused(("n", "o"), None, stdin, stdout)))
+        after = mode()
+    finally:
+        termios.tcdrain = drain
+        TYPED_AHEAD.clear()
+        fake.close()
+    t.check("only the key typed after the line was drawn and the rest dropped", key == "o", repr(key))
+    t.check("drawn, drained, dropped, in that order", steps == ["draw", "drain", "discard"], repr(steps))
+    t.check("without fresh a key typed while the line is drawn counts, as ever", kept == ("n", ["draw"]), repr(kept))
+    t.check("a terminal that refuses to drain or to drop gives no key: EOFError", refused == ["EOFError"] * 3,
+            repr(refused))
+    t.check("the terminal's mode put back", after == before, f"{before!r} -> {after!r}")
+    piped = Prompt(("y", "n"), None, io.StringIO("n\n"), io.StringIO()).read(fresh=True)
+    t.check("input that is no terminal keeps its lines", piped == "n", repr(piped))
+
+
+def t_prompt_fresh_gone(t: T) -> None:
+    # the window closed while the question is drawn: the real refusal, whichever call meets it
+    master, slave = os.openpty()
+
+    class Closing(Prompt):
+        def draw(self) -> None:
+            os.close(master)
+
+    try:
+        with open(slave, encoding="utf-8", closefd=False) as stdin:
+            try:
+                got = repr(Closing(("y",), None, stdin, io.StringIO()).read(wait=1, fresh=True))
+            except (EOFError, OSError, termios.error) as e:
+                got = f"{type(e).__name__}: {e} (after {e.__context__!r})"
+    finally:
+        os.close(slave)
+    t.check("a terminal gone while the line is drawn ends as the end of the input", got.startswith("EOFError"), got)
+
+
 def t_picture_answer(t: T) -> None:
     # the real case: my-docs sort in iTerm2 beeped and took no Q or Ctrl-C -- iTerm2's answer to each picture,
     # arriving while the key line waited, was read as keys
@@ -3273,7 +3912,7 @@ def t_picture_answer(t: T) -> None:
             t.check("prompt: Ctrl-C inside an answer interrupts", False)
         except KeyboardInterrupt:
             pass
-        e = _Editor("note", t.tmp, "", (), stdin, out)
+        e = _Editor("note", t.tmp, "", (), "", stdin, out)
 
         def feed(text: str) -> list[Outcome | None]:
             return [e._feed(ch) for ch in text]   # pyright: ignore[reportPrivateUsage] -- the reader alone, no pty
@@ -3505,6 +4144,23 @@ def t_frame_leave_erases(t: T) -> None:
             out.getvalue().endswith("a long row of the last view\x1b[?1049l\x1b[Jshort"), repr(out.getvalue()))
 
 
+def t_frame_nested(t: T) -> None:
+    out = _TtyText()
+    with Frame(out) as outer:
+        outer.clear()
+        out.write("outer")
+        with Frame(out) as inner:
+            inner.clear()
+            out.write("inner")
+        out.write("still-outer")
+    out.write("normal")
+    got = out.getvalue()
+    t.check("nested Frame shares the outer alternate screen: one enter at the start, one leave at the end",
+            got.count(FRAME_ON) == 1 and got.count(FRAME_OFF) == 1
+            and got.startswith(f"{FRAME_ON}{FRAME_CLEAR}outer{FRAME_CLEAR}innerstill-outer{FRAME_OFF}normal"),
+            repr(got))
+
+
 def t_busy_not_a_terminal(t: T) -> None:
     out = io.StringIO()
     with Busy("sending", out) as b:
@@ -3566,7 +4222,7 @@ def t_detect_direct(t: T) -> None:
 
 def t_detect_emoji_cells(t: T) -> None:
     warn = "⚠" + EMOJI_STYLE
-    table = "| a | b |\n|---|---|\n| x | " + warn + " |\n| long | ✅ |\n"
+    table = "| a | b |\n|---|---|\n| " + warn + " | x |\n| ✅ | long |\n"
 
     def measured(at: Sequence[bytes]) -> tuple[Terminal, bytes, int, tuple[str, ...]]:
         fake = FakeTerminal({XTVERSION: [b"\x1bP>|ShellFish 2026.36\x1b\\"], DSR: list(at), DA1: [b"\x1b[?62;4c"]})
@@ -3580,7 +4236,8 @@ def t_detect_emoji_cells(t: T) -> None:
         one, seen, n, rows = measured([b"\x1b[5;10R", b"\x1b[5;11R"])
         t.check("the terminal moved 1 column for ⚠️: cells() counts it 1", (one.emoji_cells, n) == (1, 1),
                 repr((one, n)))
-        t.check("the table pads ⚠️ by that count: a space more than ✅ gets", len({cells(r) for r in rows if r}) == 1
+        t.check("the table pads ⚠️ by that count: a space more than ✅ gets",
+                len({cells(r.split("│")[0]) for r in rows if "│" in r}) == 1
                 and any(warn + "  │" in r for r in rows) and any("✅ │" in r for r in rows), "\n".join(rows))
         t.check("said in -V's line", "⚠️ 1 cell)" in one.said(), one.said())
         t.check("⚠️ written between two cursor reports, then wiped", EMOJI_MEASURE in seen, repr(seen))
@@ -4086,34 +4743,61 @@ def t_render_wrap(t: T) -> None:
 
 def t_render_style(t: T) -> None:
     got = render("**a** *b* `*c*`", 40).lines
-    t.check("bold, italic; code as written", got == ("\x1b[1ma\x1b[22m \x1b[3mb\x1b[23m `*c*`",), repr(got))
+    t.check("bold, italic; code plain as written (no grey box, no added space)",
+            got == ("\x1b[1ma\x1b[22m \x1b[3mb\x1b[23m `*c*`",), repr(got))
     got = render("**one two**", 3).lines
     t.check("bold across a wrap: closed at the row's end, opened again on the next",
             got == ("\x1b[1mone\x1b[0m", "\x1b[1mtwo\x1b[22m"), repr(got))
-    got = render("# Title\n## Sub", 20).lines
-    t.check("# bold and underlined, ## bold, their #s gone",
-            got == ("\x1b[4m\x1b[1mTitle\x1b[22m\x1b[24m", "\x1b[1mSub\x1b[22m"), repr(got))
+    got = render("# Title\n## Sub\n### `POLL` here", 40).lines
+    t.check("# bold and underlined, ## and ### bold, their #s gone, code plain inside",
+            got == ("\x1b[4m\x1b[1mTitle\x1b[22m\x1b[24m", "\x1b[1mSub\x1b[22m", "\x1b[1m`POLL` here\x1b[22m"), repr(got))
     got = render("> **yes** no", 6).lines
     t.check("a box's bar never styled", got == ("| \x1b[1myes\x1b[22m", "| no"), repr(got))
+
+
+def t_render_heading_indent(t: T) -> None:
+    doc = (
+        "## Title\n\n"
+        "A paragraph mentioning `POLL` and `0.5s`.\n\n"
+        "### Summary\n\n"
+        "- **Time base.** One two three four five six seven eight.\n"
+        "  - Nested bullet that wraps cleanly too.\n"
+        "> Quoted text under a heading.\n"
+    )
+    got = render(doc, 32).lines
+    shown = [plain(x) for x in got]
+    t.check("headings bold with no ## or ###; body indented two spaces under its title",
+            got[0] == "\x1b[1mTitle\x1b[22m" and shown[2].startswith("  A paragraph")
+            and got[5] == "\x1b[1mSummary\x1b[22m" and not any("##" in r for r in shown), repr(shown))
+    t.check("code words plain: no grey background, no red, no added space around POLL",
+            "`POLL`" in "".join(got) and "48;5;" not in "".join(got) and "38;5;" not in "".join(got)
+            and " POLL " not in " ".join(shown), repr(got))
+    bullet_i = next(i for i, r in enumerate(shown) if r.startswith("  - Time base."))
+    t.check("bullet indented under title, later lines hanging under the first line's text, bold lead word",
+            shown[bullet_i + 1].startswith("    ") and not shown[bullet_i + 1].startswith("    -")
+            and "\x1b[1mTime base.\x1b[22m" in got[bullet_i], repr((got[bullet_i:bullet_i + 2], shown)))
+    nested_i = next(i for i, r in enumerate(shown) if r.startswith("    - Nested"))
+    t.check("nested bullet indented deeper, its later line hanging under its text",
+            shown[nested_i + 1].startswith("      "), repr(shown[nested_i:nested_i + 2]))
+    t.check("blockquote under heading keeps the section indent",
+            any(r.startswith("  | Quoted") for r in shown), repr(shown))
 
 
 def t_render_table(t: T) -> None:
     text = ("| state    | kept | where              |\n|----------|------|--------------------|\n"
             "| open     | ✅   | QUESTIONS.local.md |\n| answered | ❌   | git only           |")
-    want = ("┌──────────┬──────┬────────────────────┐",
-            "│ state    │ kept │ where              │",
-            "├──────────┼──────┼────────────────────┤",
-            "│ open     │ ✅   │ QUESTIONS.local.md │",
-            "│ answered │ ❌   │ git only           │",
-            "└──────────┴──────┴────────────────────┘")
+    want = (" state    │ kept │ where",
+            "──────────┼──────┼────────────────────",
+            " open     │ ✅   │ QUESTIONS.local.md",
+            " answered │ ❌   │ git only")
     got = render(text, 60, style=False).lines
-    t.check("a table in box characters, its emoji two cells", got == want, "\n".join(got))
-    got = render(text, 34, style=False).lines
+    t.check("a table in thin lines (no outer box), its emoji two cells", got == want, "\n".join(got))
+    got = render(text, 32, style=False).lines
     t.check("too wide: the widest column narrowed, a word longer than its cell split inside it",
-            got[3:5] == ("│ open     │ ✅   │ QUESTIONS.lo │", "│          │      │ cal.md       │")
-            and all(cells(x) <= 34 for x in got), "\n".join(got))
-    head = render(text, 60).lines[1]
-    t.check("the header bold, the borders not", head.startswith("│ \x1b[1mstate\x1b[22m") and plain(head) == want[1],
+            got[2:4] == (" open     │ ✅   │ QUESTIONS.lo", "          │      │ cal.md")
+            and all(cells(x) <= 32 for x in got), "\n".join(got))
+    head = render(text, 60).lines[0]
+    t.check("the header bold, the dividers not", head.startswith(" \x1b[1mstate\x1b[22m") and plain(head) == want[0],
             repr(head))
 
 
@@ -4129,9 +4813,9 @@ def t_render_fence(t: T) -> None:
 def t_render_sample(t: T) -> None:
     got = subprocess.run([sys.executable, "-I", "-S", os.path.realpath(__file__), "sample"], capture_output=True,
                          text=True, stdin=subprocess.DEVNULL, timeout=30)
-    t.check("sample in a pipe: rc 0, no escape codes, a table and the box", got.returncode == 0
-            and "\x1b" not in got.stdout and "┌" in got.stdout and "| Recommend **yes**" in got.stdout,
-            got.stdout + got.stderr)
+    t.check("sample in a pipe: rc 0, no escape codes, a thin-line table and the box", got.returncode == 0
+            and "\x1b" not in got.stdout and "┼" in got.stdout and "│" in got.stdout
+            and "| Recommend **yes**" in got.stdout, got.stdout + got.stderr)
 
 
 SCREEN_CODE: Final = re.compile(r"\x1b\[([0-9;?]*)([A-Za-z~])")
@@ -4140,13 +4824,15 @@ SCREEN_OSC: Final = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")   # OSC: a 
 
 class Screen:
     """What a terminal ROWS by COLUMNS shows after the output fed to it --
-    the codes the editor writes: CR, LF (scrolling at the bottom), the
-    cursor moved up, down, right, to a column, the screen and the line
-    erased from the cursor; colours, modes and OSC messages left out."""
+    the codes the editor and viewer write: CR, LF (scrolling at the bottom),
+    the cursor moved up, down, right, to a column, to (row, col) (H), the
+    screen and the line erased (2J, J, K), and the alternate screen
+    (1049h/1049l); colours, other modes and OSC messages left out."""
 
     def __init__(self, rows: int, columns: int) -> None:
         self.grid: list[list[str]] = [[" "] * columns for _ in range(rows)]
         self.row, self.col, self.columns = 0, 0, columns
+        self.saved: tuple[list[list[str]], int, int] | None = None
 
     def feed(self, text: str) -> Screen:
         i = 0
@@ -4157,9 +4843,24 @@ class Screen:
                 continue
             m = SCREEN_CODE.match(text, i)
             if m:
-                n = int(m.group(1)) if m.group(1).isdigit() else 1
-                how, last = m.group(2), len(self.grid) - 1
-                if how == "A":
+                arg, how, last = m.group(1), m.group(2), len(self.grid) - 1
+                n = int(arg) if arg.isdigit() else 1
+                if arg == "?1049" and how == "h":
+                    if self.saved is None:
+                        self.saved = ([list(r) for r in self.grid], self.row, self.col)
+                        self.grid = [[" "] * self.columns for _ in range(len(self.grid))]
+                        self.row = self.col = 0
+                elif arg == "?1049" and how == "l":
+                    if self.saved is not None:
+                        self.grid, self.row, self.col = self.saved
+                        self.saved = None
+                elif how == "H":
+                    parts = arg.split(";") if arg else []
+                    r = int(parts[0]) if parts and parts[0].isdigit() else 1
+                    c = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 1
+                    self.row = min(max(r - 1, 0), last)
+                    self.col = min(max(c - 1, 0), self.columns - 1)
+                elif how == "A":
                     self.row = max(0, self.row - n)
                 elif how == "B":
                     self.row = min(last, self.row + n)
@@ -4167,6 +4868,8 @@ class Screen:
                     self.col = min(self.columns - 1, self.col + n)
                 elif how == "G":
                     self.col = n - 1
+                elif how == "J" and arg == "2":
+                    self.grid = [[" "] * self.columns for _ in range(len(self.grid))]
                 elif how in "JK":
                     self.grid[self.row][self.col:] = [" "] * (self.columns - self.col)
                     for r in range(self.row + 1, len(self.grid)) if how == "J" else ():
@@ -4191,8 +4894,162 @@ class Screen:
         return ["".join(r).rstrip() for r in self.grid]
 
 
+def view_on_pty(t: T, text: str, feed: Sequence[bytes], rows: int = 24, columns: int = 80, title: str = "",
+                markdown: bool = True, outer_frame: bool = False) -> tuple[BaseException | None, str]:
+    """view() on a fake terminal ROWS by COLUMNS, FEED typed into it a part
+    at a time: the exception it raised (or None) and all it wrote."""
+    fake, saved = raw_pty()
+    fcntl.ioctl(fake.slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
+    before = termios.tcgetattr(fake.slave)
+    stdin, stdout = fake.streams()
+    raised: list[BaseException | None] = []
+
+    def run() -> None:
+        try:
+            if outer_frame:
+                with Frame(stdout):
+                    view(text, title, markdown=markdown, stdin=stdin, stdout=stdout)
+            else:
+                view(text, title, markdown=markdown, stdin=stdin, stdout=stdout)
+            raised.append(None)
+        except (Exception, KeyboardInterrupt) as e:     # noqa: BLE001 -- the test reads what it raised
+            raised.append(e)
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    for part in feed:
+        time.sleep(0.08)
+        os.write(fake.master, part)
+    worker.join(5)
+    stuck = worker.is_alive()
+    if stuck:
+        os.write(fake.master, b"\x03")
+        worker.join(5)
+    mode = termios.tcgetattr(fake.slave)
+    termios.tcsetattr(fake.slave, termios.TCSANOW, saved)
+    seen = fake.close().decode("utf-8", "replace")
+    t.check("view: the terminal's mode put back", mode == before, repr(mode))
+    return (TimeoutError("view() still waits") if stuck or not raised else raised[0]), seen
+
+
+def t_view_scroll(t: T) -> None:
+    doc = "\n".join(f"row {i:02d}" for i in range(1, 51))
+    err, seen = view_on_pty(t, doc, [b"j", b"\x1b[B", b"k", b" ", b"b", b"d", b"u", b"G", b"g", b"\x1b[6~",
+                                     b"\x1b[5~", b"\x1b[F", b"\x1b[H", b"G", b"q"], rows=10, columns=60, title="doc")
+    t.check("scrolling keys and q end cleanly", err is None, repr(err))
+    before_leave = seen.split(FRAME_OFF)[0]
+    screen = Screen(10, 60).feed(before_leave).lines()
+    t.check("G reaches the end: row 50 visible, status bar shows END and title",
+            "row 50" in screen and "row 01" not in screen and "doc" in screen[-1] and "(END)" in screen[-1],
+            repr(screen))
+    restored = Screen(10, 60).feed("prompt$ \r\n" + seen).lines()
+    t.check("the screen before view() is back on exit, cursor shown",
+            FRAME_ON in seen and FRAME_OFF in seen and CURSOR_SHOW in seen
+            and restored[0] == "prompt$" and "row 50" not in "\n".join(restored), repr(restored[:4]))
+    err, seen = view_on_pty(t, doc, [b"\x03"], rows=10, columns=60)
+    t.check("Ctrl-C raises KeyboardInterrupt and restores the screen",
+            isinstance(err, KeyboardInterrupt) and FRAME_OFF in seen and CURSOR_SHOW in seen, repr(err))
+    err, seen = view_on_pty(t, doc, [b"q"], rows=10, columns=60, outer_frame=True)
+    t.check("nested inside an outer Frame: only one FRAME_ON and one FRAME_OFF",
+            err is None and seen.count(FRAME_ON) == 1 and seen.count(FRAME_OFF) == 1, repr(err))
+
+
+def t_view_search(t: T) -> None:
+    doc = "\n".join([f"line {i:02d}: " + ("Alpha **Marker** here" if i in (2, 18, 35) else "plain words")
+                     for i in range(1, 41)])
+    err, seen = view_on_pty(t, doc, [b"/marker\r", b"n", b"n", b"n", b"N", b"q"], rows=10, columns=60)
+    t.check("case-insensitive / search, n/N and wrap end cleanly", err is None, repr(err))
+    before_leave = seen.split(FRAME_OFF)[0]
+    screen = Screen(10, 60).feed(before_leave).lines()
+    # /marker -> row 2 (idx 1/3), n -> 18 (2/3), n -> 35 (3/3), n -> wraps to 2 (1/3), N -> wraps back to 35 (3/3)
+    t.check("case-insensitive search jumps to Marker, wraps on n/N, lands on line 35",
+            any(r.startswith("line 35:") for r in screen) and "/marker 3/3 (wrapped)" in screen[-1], repr(screen))
+    t.check("matched word highlighted in reverse video inside bold text without breaking codes",
+            "\x1b[1m\x1b[7mMarker\x1b[27m\x1b[22m" in before_leave, repr(before_leave[-300:]))
+    err, seen = view_on_pty(t, doc, [b"G", b"?marker\r", b"n", b"q"], rows=10, columns=60)
+    screen = Screen(10, 60).feed(seen.split(FRAME_OFF)[0]).lines()
+    t.check("? searches backwards from the end, n steps further backwards to line 18",
+            err is None and screen[0].startswith("line 18:") and "?marker 2/3" in screen[-1], repr(screen))
+    err, seen = view_on_pty(t, doc, [b"/nope\r", b"q"], rows=10, columns=60)
+    screen = Screen(10, 60).feed(seen.split(FRAME_OFF)[0]).lines()
+    t.check("missing pattern reported in the status bar",
+            err is None and "not found: nope" in screen[-1], repr(screen[-1]))
+    err, seen = view_on_pty(t, doc, [b"/marx\x7fker\r", b"/", b"\x1b", b"q"], rows=10, columns=60)
+    t.check("Backspace edits the search query and Esc cancels a new search",
+            err is None and "/marker 1/3" in seen, repr(err))
+
+
+def t_view_markdown(t: T) -> None:
+    # same structure as a multi-section design doc: ## title, ### subsections, inline `POLL`, multi-line bullets
+    # with bold lead words, nested bullets, top-level and indented tables -- checked at 100 and 160 columns
+    doc = (
+        "## 6a868a. Test worlds look twice a second: POLL and REST_POLL take a fraction, BUSY stays whole\n\n"
+        "### Executive summary\n\n"
+        "A supervisor looks every 0.5 s (`POLL`, `REST_POLL` take `0.5s`) and its post waits 0 s, not 1 s. "
+        "BUSY stays whole, as tmux tells output to the second.\n\n"
+        "### Summary\n\n"
+        "- **Time base.** The pause between two looks runs on the process's own clock (`select`/`sleep` with "
+        "a float), so it may be a fraction and wraps onto a second line even at wide widths when long enough.\n"
+        "- **Records.** Their form does not change. What relied on a whole-second POLL is updated cleanly.\n"
+        "  - Nested bullet indented under its parent, its later lines hanging under the first line's text as well.\n\n"
+        "### Records\n\n"
+        "| record | today | with POLL 0.5s, as built |\n"
+        "|---|---|---|\n"
+        "| item times | whole seconds | the same |\n"
+        "| `limited_now` | looks back POLL, 1 s at least | 1 s (`poll_grace`) |\n"
+    )
+    table_widths: dict[int, int] = {}
+    for cols in (100, 160):
+        err, seen = view_on_pty(t, doc, [b"q"], rows=40, columns=cols, title="design 6a868a")
+        t.check(f"view markdown at {cols} columns ends cleanly", err is None, repr(err))
+        before_leave = seen.split(FRAME_OFF)[0]
+        screen = Screen(40, cols).feed(before_leave).lines()
+        body = screen[:-1]
+        sep_rows = [r for r in body if "┼" in r]
+        table_widths[cols] = cells(sep_rows[0]) if sep_rows else 0
+        t.check(f"at {cols} columns: no '##', no grey box/red, no added space around POLL",
+                not any("##" in r for r in body)
+                and "48;5;" not in before_leave and "38;5;" not in before_leave
+                and "(`POLL`, `REST_POLL` take `0.5s`)" in " ".join(r.strip() for r in body)
+                and "( POLL " not in " ".join(r.strip() for r in body), "\n".join(body[:12]))
+        bullet_i = next(i for i, r in enumerate(body) if r.startswith("  - Time base."))
+        t.check(f"at {cols} columns: bullet indented under title, bold lead word, later line hangs under text",
+                body[bullet_i + 1].startswith("    ") and not body[bullet_i + 1].startswith("    -")
+                and "\x1b[1mTime base.\x1b[22m" in before_leave, "\n".join(body[bullet_i - 2:bullet_i + 4]))
+        t.check(f"at {cols} columns: thin-line table (no outer box corner), every row fits window",
+                bool(sep_rows) and not any("┌" in r for r in body)
+                and any("│" in r and "limited_now" in r for r in body)
+                and all(cells(r) <= cols - 1 for r in body), "\n".join(body))
+    t.check("at 160 columns the rendered text uses more width than at 100",
+            table_widths[160] >= table_widths[100] > 0, repr(table_widths))
+
+
+def t_view_pipe(t: T) -> None:
+    out = io.StringIO()
+    view("## Heading\n\n- **item** `code`", stdin=io.StringIO(), stdout=out)
+    t.check("pipe: rendered Markdown without escape codes, indented under heading",
+            "\x1b" not in out.getvalue() and "## Heading\n\n  - **item** `code`\n" == out.getvalue(),
+            repr(out.getvalue()))
+    lit = io.StringIO()
+    view("## literal\n| a | b |\n|---|---|", markdown=False, stdin=io.StringIO(), stdout=lit)
+    t.check("pipe with markdown=False: literal text, never Markdown",
+            lit.getvalue() == "## literal\n| a | b |\n|---|---|\n", repr(lit.getvalue()))
+    md = os.path.join(t.tmp, "note.md")
+    with open(md, "w", encoding="utf-8") as fh:
+        fh.write("## Note\n\n- one\n")
+    me = os.path.realpath(__file__)
+    r = subprocess.run([sys.executable, "-I", "-S", me, "view", md], check=False, capture_output=True, text=True,
+                       stdin=subprocess.DEVNULL, timeout=30)
+    t.check("cli view <FILE> in a pipe prints the rendered file",
+            r.returncode == 0 and r.stdout == "## Note\n\n  - one\n" and r.stderr == "", r.stdout + r.stderr)
+    miss = subprocess.run([sys.executable, "-I", "-S", me, "view", os.path.join(t.tmp, "missing.md")],
+                          check=False, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30)
+    t.check("cli view of a missing file: ERROR 011, rc 1",
+            miss.returncode == 1 and miss.stderr.startswith("ERROR 011 [1]:"), miss.stderr)
+
+
 def edit_on_pty(t: T, feed: Sequence[bytes], rows: int = 24, columns: int = 80, text: str = "",
-                images: Sequence[str] = (), waits: Sequence[float] = ()) -> tuple[Edited | None | BaseException, str]:
+                images: Sequence[str] = (), waits: Sequence[float] = (),
+                info: str = "") -> tuple[Edited | None | BaseException, str]:
     """edit() on a fake terminal ROWS by COLUMNS, FEED typed into it a part
     at a time, each after its WAITS (80 ms where none is given): what it
     gave back -- or raised -- and all it wrote."""
@@ -4204,7 +5061,8 @@ def edit_on_pty(t: T, feed: Sequence[bytes], rows: int = 24, columns: int = 80, 
 
     def run() -> None:
         try:
-            got.append(edit("an answer", os.path.join(t.tmp, "keep"), text, images, stdin=stdin, stdout=stdout))
+            got.append(edit("an answer", os.path.join(t.tmp, "keep"), text, images, info=info,
+                            stdin=stdin, stdout=stdout))
         except (Exception, KeyboardInterrupt) as e:     # noqa: BLE001 -- the test reads what it raised
             got.append(e)
     worker = threading.Thread(target=run, daemon=True)
@@ -4229,10 +5087,13 @@ def t_edit_lines(t: T) -> None:
                                 b"!", b"\x1b[B", b"\x1b[H", b"> ", b"\x1b[3~", b"\x1b[200~one\rtwo\x1b[201~", b"\x13"])
     t.check("Backspace joins lines, Enter splits, Up and End, Down and Home, Delete, a pasted text's line breaks",
             got == Edited("hello!\n> one\ntwoorld", ()), repr(got))
-    screen = Screen(24, 80).feed(seen).lines()
-    t.check("the text on the screen once, under the band", screen.count("hello!") == 1 and "> one" in screen
-            and "twoorld" in screen and "an answer: saved, 3 line(s), 0 image(s)" in screen, repr(screen[:8]))
-    t.check("paste mode on, and off at the end", PASTE_ON in seen and seen.endswith(PASTE_OFF), repr(seen[-30:]))
+    screen = Screen(24, 80).feed(seen.split(FRAME_OFF)[0]).lines()
+    t.check("the text on the full-screen editor once, under the band", screen.count("hello!") == 1 and "> one" in screen
+            and "twoorld" in screen and screen[0] == "an answer", repr(screen[:8]))
+    restored = Screen(24, 80).feed("before edit\r\n" + seen).lines()
+    t.check("the screen before edit() is back when it ends, paste mode off",
+            FRAME_ON in seen and FRAME_OFF in seen and restored[0] == "before edit" and "hello!" not in restored
+            and PASTE_ON in seen and seen.endswith(PASTE_OFF), repr(restored[:4]))
 
 
 def t_osc7(t: T) -> None:
@@ -4264,7 +5125,7 @@ def t_edit_paste_path(t: T) -> None:
                                 b"\x1b[200~/var/folders/x/T/pasted-image-1.png\x1b[201~", b"\x13"])
     t.check("a pasted path is that image at the cursor, a space before it", got == Edited("see this [image 1] ok",
                                                                                          (png,)), repr(got))
-    screen = Screen(24, 80).feed(seen).lines()
+    screen = Screen(24, 80).feed(seen.split(FRAME_OFF)[0]).lines()
     t.check("the sentence on the screen once, no stray character", screen.count("see this [image 1] ok") == 1
             and sum(r.count("see this") for r in screen) == 1, repr(screen[:6]))
     t.check("said above it: the image; a path from another machine, with what to do", "[image 1]: shot.png, 2x1 PNG"
@@ -4285,7 +5146,7 @@ def t_edit_paste_base64(t: T) -> None:
     t.check("base64 pasted in parts: one image, kept whole", got == Edited("a sentence [image 1]", (keep,))
             and kept == data, repr(got))
     t.check("no base64 ever drawn", b64[:12] not in seen and b64[-40:-20] not in seen, repr(seen[:200]))
-    screen = Screen(24, 80).feed(seen).lines()
+    screen = Screen(24, 80).feed(seen.split(FRAME_OFF)[0]).lines()
     t.check("the sentence once, and how the image came", screen.count("a sentence [image 1]") == 1
             and "812x430 PNG, 3 KB, pasted as base64" in seen, repr(screen[:6]))
 
@@ -4327,12 +5188,11 @@ def t_edit_vi(t: T) -> None:
     got, _ = edit_on_pty(t, [b"one\rtwo\rthree", b"\x1b", b"k", b"dd", b"x", b"O", b"new", b"\x1bZZ"])
     t.check("Esc, k up, dd, x, O, Esc typed with Z at once, ZZ", got == Edited("one\nnew\nhree", ()), repr(got))
     got, seen = edit_on_pty(t, [b"abc", b"\x1b", b"ZQ"])
-    t.check("ZQ throws it away: None", got is None and "an answer: thrown away" in Screen(24, 80).feed(seen).lines(),
+    t.check("ZQ throws it away: None, screen restored", got is None and FRAME_ON in seen and FRAME_OFF in seen,
             repr(got))
     got, seen = edit_on_pty(t, [b"abc", b"\x1b", b":wq", b"\r"])
     t.check(":wq and Return saves, the command drawn in the band, not in the text",
-            got == Edited("abc", ()) and "\n:wq\r" in seen
-            and Screen(24, 80).feed(seen).lines()[1].startswith("an answer: saved"), repr(got))
+            got == Edited("abc", ()) and "\n:wq\x1b[K" in seen and FRAME_OFF in seen, repr(got))
     t.check("both bands fit an 80-column window whole", cells(EDIT_HINT) < 80 and cells(EDIT_VI_HINT) < 80,
             repr(EDIT_VI_HINT))
     got, _ = edit_on_pty(t, [b"abc", b"\x1b", b":x", b"\r"])
@@ -4347,18 +5207,81 @@ def t_edit_vi(t: T) -> None:
     t.check("an unknown command (:w) saves nothing and is said; Esc leaves a command line unrun",
             got == Edited("abcde", ()) and "not an editor command: :w" in seen, repr(got))
     got, seen = edit_on_pty(t, [b"abc", b"\x03"])
-    t.check("Ctrl-C raises KeyboardInterrupt, paste mode off", isinstance(got, KeyboardInterrupt)
-            and seen.endswith(PASTE_OFF), repr(got))
+    t.check("Ctrl-C raises KeyboardInterrupt, frame left and paste mode off", isinstance(got, KeyboardInterrupt)
+            and FRAME_OFF in seen and seen.endswith(PASTE_OFF), repr(got))
 
 
 def t_edit_window(t: T) -> None:
     text = "\n".join(f"line {i}" for i in range(1, 11)) + "\n" + "x" * 45
     got, seen = edit_on_pty(t, [b"\x1b[A" * 3, b"\x1b[B" * 3, b"\x13"], rows=8, columns=20, text=text)
     t.check("the text kept", got == Edited(text, ()), repr(got))
-    screen = Screen(8, 20).feed(seen).lines()
+    screen = Screen(8, 20).feed(seen.split(FRAME_OFF)[0]).lines()
     t.check("a long line wrapped at 19 cells, the window scrolled to the cursor, no row wider",
             screen.count("x" * 19) == 2 and "x" * 7 in screen and "line 1" not in screen
             and all(cells(r) <= 19 for r in screen), repr(screen))
+
+
+def t_edit_info(t: T) -> None:
+    # the real case: a question with bold headings, inline code, bullet list and a Markdown table as info=
+    item = (
+        "One module, `my_task.py`, checks the form with no model, draws it, and refuses a wall of text.\n\n"
+        "  **QUESTION**\n"
+        "  Is the design done reviewing, to be built?\n\n"
+        "  **GIVEN**\n"
+        "  - **Stands:** designed and reviewed in 3 gates.\n\n"
+        "  **The standard**, the same for a task and a step, in this order:\n\n"
+        "  | part | rule | who writes it |\n"
+        "  |---|---|---|\n"
+        "  | TITLE | what is reached when it is done; one goal; opens with an action word that is no gesture "
+        "(not Click, Press, Run); at most 85 cells (characters on the screen); ends in `?` only in a step, when "
+        "y or n answers it | the session |\n"
+        "  | WHY | what goes wrong until then; at most 85 cells | the session |\n"
+        "  | CAREFUL | what the task breaks or stops, such as a restart; starts only on a `y` you type: no "
+        "default | the session |\n"
+        "  | KEYS | one key line, the same everywhere | the module |\n"
+    )
+    widths: dict[int, int] = {}
+    for cols in (100, 160):
+        got, seen = edit_on_pty(t, [b"split, please", b"\x13"], rows=30, columns=cols, info=item)
+        t.check(f"info= at {cols} columns: typed text alone comes back, never info",
+                got == Edited("split, please", ()), repr(got))
+        before_leave = seen.split(FRAME_OFF)[0]
+        screen = Screen(30, cols).feed(before_leave).lines()
+        sep_rows = [r for r in screen if "┼" in r]
+        widths[cols] = cells(sep_rows[0]) if sep_rows else 0
+        t.check(f"info= at {cols} columns: table drawn with thin lines, no '# ' and no '|---|', plain code, "
+                "hanging bullet, typed text below",
+                bool(sep_rows) and any("part" in r and "rule" in r and "who writes it" in r and "│" in r for r in screen)
+                and any("TITLE" in r and "the session" in r for r in screen)
+                and not any(r.lstrip().startswith("# ") for r in screen)
+                and not any("|---|" in r for r in screen)
+                and not any("┌" in r for r in screen)
+                and "split, please" in screen
+                and "`my_task.py`" in before_leave
+                and "48;5;" not in before_leave and "38;5;" not in before_leave
+                and "  - \x1b[1mStands:\x1b[22m" in before_leave
+                and all(cells(r) <= cols - 1 for r in screen), "\n".join(screen[:18]))
+        restored = Screen(30, cols).feed("prompt$ \r\n" + seen).lines()
+        t.check(f"info= at {cols} columns: screen before edit() is back when it ends",
+                restored[0] == "prompt$" and "TITLE" not in "\n".join(restored), repr(restored[:4]))
+    t.check("at 160 columns the table uses the wider window (not capped at 100)",
+            widths[160] > widths[100] > 0, repr(widths))
+    # scrolling info= independently while typing below
+    long_info = "\n".join(f"detail row {i:03d}" for i in range(1, 61))
+    got, seen = edit_on_pty(t, [b"hello", b"\x04", b"\x1b[1;2B", b" world", b"\x13"],
+                            rows=20, columns=80, info=long_info)
+    screen = Screen(20, 80).feed(seen.split(FRAME_OFF)[0]).lines()
+    t.check("scrolling info= (Ctrl+D, Shift+Down) moves the upper pane without disturbing typed text",
+            got == Edited("hello world", ()) and "detail row 001" not in screen
+            and any("detail row 01" in r for r in screen) and "hello world" in screen
+            and any("Ctrl+U/D" in r for r in screen), "\n".join(screen))
+    # ADVERSARIAL: a 200-line info still leaves at least 5 lines to write in
+    huge_info = "\n".join(f"item line {i:03d}" for i in range(1, 201))
+    got, seen = edit_on_pty(t, [b"w1\rw2\rw3\rw4\rw5", b"\x13"], rows=24, columns=80, info=huge_info)
+    screen = Screen(24, 80).feed(seen.split(FRAME_OFF)[0]).lines()
+    t.check("ADVERSARIAL: a 200-line info leaves at least 5 lines to write in (all 5 visible at once)",
+            got == Edited("w1\nw2\nw3\nw4\nw5", ()) and all(f"w{k}" in screen for k in range(1, 6))
+            and "item line 001" in screen, "\n".join(screen))
 
 
 def t_edit_external(t: T) -> None:
@@ -4477,7 +5400,7 @@ def t_replay(t: T) -> None:
         got, seen = edit_on_pty(t, feed, waits=waits)
         t.check(f"{name}: edit() gives back what it gave when recorded", isinstance(got, Edited)
                 and got.text == fx.expect and len(got.images) == fx.images, repr(got))
-        screen = Screen(24, 80).feed(seen).lines()
+        screen = Screen(24, 80).feed(seen.split(FRAME_OFF)[0]).lines()
         t.check(f"{name}: each line of the text on the screen once", all(
             sum(r.count(line) for r in screen) == 1 for line in fx.expect.split("\n") if line.strip()), repr(screen[:8]))
         t.check(f"{name}: no base64 drawn", "iVBORw0KGgo" not in seen, repr(seen[:200]))
@@ -4692,6 +5615,9 @@ TESTS: Final[Sequence[tuple[str, Callable[[T], None]]]] = (
     ("prompt: a submenu offers its keys and Esc", t_prompt_submenu),
     ("prompt: keys typed while the terminal answers are kept", t_typed_ahead),
     ("prompt: drop_pending drops typed-ahead keys and late replies, a pipe keeps its lines", t_drop_pending),
+    ("prompt: space with a caller's label is its own key, drawn by its name", t_prompt_space),
+    ("prompt: read(fresh=True) takes only a key typed after the line was drawn", t_prompt_fresh),
+    ("prompt: read(fresh=True) on a terminal gone meanwhile is the end of the input", t_prompt_fresh_gone),
     ("ask: ended without the answer, a record says how long and why", t_unanswered),
     ("picture answer: iTerm2's ESC _G...ESC \\ is no key, in a prompt and the editor", t_picture_answer),
     ("show: clear_images deletes every picture drawn", t_clear_images),
@@ -4703,6 +5629,7 @@ TESTS: Final[Sequence[tuple[str, Callable[[T], None]]]] = (
     ("busy: not a terminal, the result line alone", t_busy_not_a_terminal),
     ("frame: alternate screen, cleared per view, left on Ctrl-C", t_frame),
     ("frame: left, erased below the cursor -- no tails of the last view", t_frame_leave_erases),
+    ("frame: nested Frame shares the outer alternate screen", t_frame_nested),
     ("busy: the block raises, the line cleared", t_busy_raises),
     ("cell size: direct and tmux", t_cell_size),
     ("kind: XTVERSION's answer names the terminal", t_kind_of),
@@ -4735,9 +5662,14 @@ TESTS: Final[Sequence[tuple[str, Callable[[T], None]]]] = (
     ("render: wrapping, lists, boxes, in a pipe", t_render_wrap),
     ("wrap: literal text, never Markdown, every row fits", t_wrap),
     ("render: emphasis and headings on a terminal", t_render_style),
+    ("render: headings indent their section and hang bullets under their text", t_render_heading_indent),
     ("render: tables", t_render_table),
     ("render: fenced blocks", t_render_fence),
     ("render: sample from a shell", t_render_sample),
+    ("view: full-screen scrolling keys, q restores screen, Ctrl-C, nested Frame", t_view_scroll),
+    ("view: case-insensitive / and ? search, n/N, wrapping, highlight", t_view_search),
+    ("view: Markdown at 100 and 160 columns -- walk look, bullets, thin-line table", t_view_markdown),
+    ("view: pipe and cli view <FILE>", t_view_pipe),
     ("edit: lines, arrows, Backspace and Delete across them", t_edit_lines),
     ("OSC 7: a folder as the terminal is told it", t_osc7),
     ("edit: the terminal told its folder (OSC 7)", t_edit_osc7),
@@ -4747,6 +5679,7 @@ TESTS: Final[Sequence[tuple[str, Callable[[T], None]]]] = (
     ("edit: image marks, a path's line, numbering", t_edit_marks),
     ("edit: vi keys, ZQ, :wq :x :q!, Ctrl-C", t_edit_vi),
     ("edit: a small window wraps and scrolls", t_edit_window),
+    ("edit: full-screen info= rendered as Markdown, scrolled on its own, 200 lines leave 5 to write", t_edit_info),
     ("edit: in an external editor", t_edit_external),
     ("edit: input that is no terminal", t_edit_pipe),
     ("record: input recorded, a fixture without the image", t_record),
