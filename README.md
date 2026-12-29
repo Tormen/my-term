@@ -21,6 +21,7 @@ my_term: what a tool can call (demo: python3 my_term.py <demo>)
   cell_size()                 a cell's height and width in pixels
   Prompt(keys, labels)        one key, no Enter: house labels, groups, marks, w writes, ⎋ back
   drop_pending(fd)            typed-ahead keys and late replies dropped before a question
+  settle(fd)                  a late answer read before another program gets the terminal
   line(prompt, value)         one line edited in place: Tab completes from choices, ⎋
   widen(term, cols)           the window made at least COLS wide                                widen 120
   Busy(text)                  a scanner beside slow work, then its result and time              busy 3
@@ -92,16 +93,17 @@ if got is not None:              # None: thrown away (ZQ or :q!, or the editor e
   is sent after it, so a terminal that does not know XTVERSION ends the wait at once. Inside tmux, tmux answers
   XTVERSION for itself, so tmux is asked instead: the terminal its client names (`client_termtype`) and whether
   `allow-passthrough` is on. Not a terminal, or no answer within 2 s: `other`, and no image is drawn. The wait is
-  that long because answers over ssh were seen to take more than 0.2 s, and one that comes after the wait is
-  echoed by the tty, and read by the next prompt. `UNANSWERED` lists each question that ended without its answer:
-  `said()` is a line for the tool's log -- the seconds waited, why it ended (`time up`, `empty read`), the replies
+  that long because answers over ssh were seen to take more than 0.2 s; a terminal that began to answer has 5 s.
+  An answer that comes later still is owed: `settle()` reads it. `UNANSWERED` lists each question that ended
+  without its answer: `said()` is a line for the tool's log -- the seconds waited, why it ended (`time up`, `empty read`), the replies
   that came, never what was typed -- and the caller clears the list.
   Directly, the same question measures `⚠️`: written between two cursor reports (DSR), then wiped (the cursor put
   back, the line cleared from there on); the columns it moved (`emoji_cells`, in `said()` when not 2) are what
   `cells()` counts for it from then on -- 2 when not measured (inside tmux, no answer, the line wrapped).
 - **`cell_size()` -> `tuple[int, int] | None`**: the cell's height and width in pixels, or `None` when unknown.
   Directly it asks the terminal with CSI 16 t; inside tmux it reads the window's cell dimensions. Call it again
-  after a resize. It waits at most 2 s for a direct answer (DA1's answer ends it sooner) and does not require tmux passthrough.
+  after a resize. It waits at most 2 s for a direct answer, 5 s once one began (DA1's answer ends it
+  sooner), and does not require tmux passthrough.
 - **`Prompt(keys, labels=None, stdin=None, stdout=None)`** draws a key line and reads one of the offered keys with
   `read(wait=0, draw=True)`. It reads `stdin` and writes `stdout`, text streams -- `sys.stdin` and `sys.stdout`
   as they are at each call, unless given -- so the line lands in order with the tool's own `print()`s, and a
@@ -146,7 +148,12 @@ if got is not None:              # None: thrown away (ZQ or :q!, or the editor e
 - **`drop_pending(fd, wait=0.1)`**, called right before a question is shown, for a tool that reads its answer
   itself (`readline()`): what was typed on the terminal `fd` before it, and a terminal's reply that comes within
   `wait` seconds, is dropped and not echoed, so the answer was typed after the question. `fd` that is no terminal
-  keeps its input, with no wait.
+  keeps its input, with no wait. An answer the terminal still owes is waited for first, as `settle()` does.
+- **`settle(fd)`**: a question to the terminal (`detect()`, `cell_size()`, ...) that ended without its answer leaves
+  the answer owed; read by a shell, it is typed at its prompt (`^[[41;3R`). `settle(fd)` reads it, unechoed, and
+  drops it, 5 s after the question at the latest; keys typed meanwhile are read next; nothing owed, no wait. A
+  normal exit, the next question and `drop_pending()` do it by themselves: call it before a program is started on
+  the terminal, and before `os.execv()` or `os._exit()`.
 - `Prompt(..., write=Write(what, keep_dir, info="", editor="", text="", images=()))`, for every prompt that
   takes words: `w` is offered with its shared label, `[w]rite`, and opens `edit()` with those arguments -- my own
   editor, or the tool's configured `editor` -- pictures pasted in, `text` and `images` there to change (for `w`

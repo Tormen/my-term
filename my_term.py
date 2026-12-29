@@ -14,6 +14,7 @@ says how to try it from a shell; `--run-tests [<filter>]` runs its tests.
 from __future__ import annotations
 
 import ast
+import atexit
 import base64
 import binascii
 import codecs
@@ -40,7 +41,7 @@ import time
 import unicodedata
 import urllib.parse
 from dataclasses import dataclass
-from typing import Any, Callable, Final, Iterator, Literal, Mapping, Protocol, Sequence, TextIO, Union
+from typing import Any, Callable, Final, Generator, Iterator, Literal, Mapping, Protocol, Sequence, TextIO, Union
 
 VERSION: Final = "1.13"
 NAME: Final = "my_term"
@@ -52,6 +53,9 @@ ANSWER_WAIT: Final = 0.2                # seconds a control string's next byte m
 # seconds a terminal has to answer ask(): DA1's answer ends the wait, so only a terminal that answers nothing waits
 # it out. Over ssh iTerm2's answers were seen to take more than 0.2 s: one that comes after the wait is echoed.
 REPLY_WAIT: Final = 2.0
+# seconds after its question an answer is still waited for: by ask() once the terminal began to answer (over ssh DA1's
+# came seconds after the others), and by settle(), so it never lands in what reads the terminal next
+OWED_WAIT: Final = 5.0
 LATE_WAIT: Final = 0.1                  # seconds drop_pending() gives a reply that comes late to come, before it flushes
 XTVERSION: Final = b"\x1b[>q"           # "which terminal are you?" -- answered ESC P >| <name version> ESC \
 DA1: Final = b"\x1b[c"                  # answered by every terminal: sent after a question, its answer ends the wait
@@ -208,65 +212,126 @@ class Unanswered:
 UNANSWERED: Final[list[Unanswered]] = []    # this run's, the oldest first: ask() adds, the caller prints and clears
 
 
+@dataclass(frozen=True)
+class Owed:
+    """An answer a terminal may still send: ask() ended before it came."""
+    until: re.Pattern[bytes]                # what ends it
+    end: float                              # time.monotonic() it is given up at
+    pid: int                                # the process that asked: a fork of it owes nothing
+
+
+OWED: Final[dict[int, Owed]] = {}           # by the descriptor the answer comes on: ask() adds, settle() takes
+
+
+@contextlib.contextmanager
+def _unechoed(fd: int, lines: bool) -> Generator[None]:
+    """FD's terminal without echo -- without LINES, each byte readable as it comes, too. Its mode is put back however
+    this ends; Ctrl-C still interrupts."""
+    saved = termios.tcgetattr(fd)
+    quiet = termios.tcgetattr(fd)
+    quiet[3] &= ~termios.ECHO
+    if not lines:
+        quiet[3] &= ~termios.ICANON
+        quiet[6][termios.VMIN], quiet[6][termios.VTIME] = 0, 0
+    termios.tcsetattr(fd, termios.TCSANOW, quiet)
+    try:
+        yield
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+
+
+def _read_until(fd: int, until: re.Pattern[bytes], end: float, answering_end: float,
+                ) -> tuple[bytes, Literal["", "time up", "empty read"]]:
+    """What came on FD until UNTIL matched it (""), or why it ended without: END passed -- ANSWERING_END, once a
+    reply came -- or an empty read. What is there already is read even after END."""
+    got = b""
+    while not until.search(got):
+        left = (answering_end if REPLY.search(got) else end) - time.monotonic()
+        if not select.select([fd], [], [], max(left, 0.0))[0]:
+            return got, "time up"
+        chunk = os.read(fd, 1024)
+        if not chunk:
+            return got, "empty read"
+        got += chunk
+    return got, ""
+
+
 def ask(question: bytes, until: re.Pattern[bytes], fd_in: int = 0, fd_out: int = 1,
         wait: float = REPLY_WAIT) -> bytes:
     """QUESTION written to the terminal (FD_OUT), its answer read from it
     (FD_IN) without echo, line editing or waiting for a line, until UNTIL
-    matches what came or WAIT seconds pass: the terminal's replies that
-    came. What the user typed meanwhile is no reply: it is kept in
-    TYPED_AHEAD, where Prompt reads it first. Ended without UNTIL, it
-    leaves an entry in UNANSWERED. The terminal's mode is put back however
+    matches what came or WAIT seconds pass -- OWED_WAIT once a first reply
+    came: the terminal's replies that came. What the user typed meanwhile
+    is no reply: it is kept in TYPED_AHEAD, where Prompt reads it first.
+    Ended without UNTIL, it leaves an entry in UNANSWERED, and the answer
+    is owed: settle() reads it. The terminal's mode is put back however
     this ends; Ctrl-C still interrupts."""
-    saved = termios.tcgetattr(fd_in)
-    raw = termios.tcgetattr(fd_in)
-    raw[3] &= ~(termios.ECHO | termios.ICANON)
-    raw[6][termios.VMIN], raw[6][termios.VTIME] = 0, 0
-    termios.tcsetattr(fd_in, termios.TCSANOW, raw)
-    got = b""
-    why: Literal["time up", "empty read"] | None = None
-    start = time.monotonic()
-    try:
+    settle(fd_in)                           # an earlier question's late answer would end this one
+    with _unechoed(fd_in, lines=False):
+        start = time.monotonic()
+        OWED[fd_in] = Owed(until, start + OWED_WAIT, os.getpid())
         os.write(fd_out, question)
-        end = time.monotonic() + wait
-        while not until.search(got):
-            left = end - time.monotonic()
-            if left <= 0 or not select.select([fd_in], [], [], left)[0]:
-                why = "time up"
-                break
-            chunk = os.read(fd_in, 1024)
-            if not chunk:
-                why = "empty read"
-                break
-            got += chunk
+        got, why = _read_until(fd_in, until, start + wait, start + max(wait, OWED_WAIT))
         waited = time.monotonic() - start
-    finally:
-        termios.tcsetattr(fd_in, termios.TCSADRAIN, saved)
     TYPED_AHEAD.extend(REPLY.sub(b"", got))
     replies = b"".join(m.group(0) for m in REPLY.finditer(got))
-    if why is not None:
+    if why:
         UNANSWERED.append(Unanswered(waited, why, replies))
+    else:
+        del OWED[fd_in]
     return replies
+
+
+def settle(fd: int) -> None:
+    """The answer FD's terminal still owes (ask() ended before it came) read and dropped, not echoed; keys typed
+    meanwhile are kept in TYPED_AHEAD. Called before something else reads the terminal: a program started on it, an
+    execv(), os._exit() -- a normal exit does it by itself. Nothing owed: nothing done. Else it ends with the answer,
+    OWED_WAIT seconds after its question at the latest. A terminal that is gone owes nothing; in the background
+    nothing is read, as it would stop this process."""
+    owed = OWED.get(fd)
+    if owed is None:
+        return
+    if owed.pid == os.getpid() and _foreground(fd):
+        try:
+            with _unechoed(fd, lines=False):
+                got, _ = _read_until(fd, owed.until, owed.end, owed.end)
+            TYPED_AHEAD.extend(REPLY.sub(b"", got))
+        except (OSError, termios.error):
+            pass
+    del OWED[fd]
+
+
+def _foreground(fd: int) -> bool:
+    """This process may use FD's terminal: it is in its foreground, or no job control is on it."""
+    try:
+        return os.tcgetpgrp(fd) == os.getpgrp()
+    except OSError:
+        return True
+
+
+@atexit.register
+def _settle_all() -> None:
+    """Nothing a terminal still owes this process is left to the shell that reads it next. Ctrl-C ends the wait."""
+    with contextlib.suppress(KeyboardInterrupt):
+        for fd in list(OWED):
+            settle(fd)
 
 
 def drop_pending(fd: int, wait: float = LATE_WAIT) -> None:
     """All input that came on FD before now, or comes within WAIT seconds,
     dropped, so an answer read next was given after its question was shown:
     keys typed ahead (TYPED_AHEAD too) and a terminal's late replies, not
-    echoed meanwhile. Called right before the question is shown. FD that is
-    no terminal keeps its input: its lines are the answers. The terminal's
-    mode is put back however this ends; Ctrl-C still interrupts."""
+    echoed meanwhile; an answer still owed is waited for (settle()). Called
+    right before the question is shown. FD that is no terminal keeps its
+    input: its lines are the answers. The terminal's mode is put back
+    however this ends; Ctrl-C still interrupts."""
     if not os.isatty(fd):
         return
-    saved = termios.tcgetattr(fd)
-    quiet = termios.tcgetattr(fd)
-    quiet[3] &= ~termios.ECHO
-    termios.tcsetattr(fd, termios.TCSANOW, quiet)
-    try:
+    settle(fd)
+    with _unechoed(fd, lines=True):
         time.sleep(wait)
         termios.tcflush(fd, termios.TCIFLUSH)
         TYPED_AHEAD.clear()
-    finally:
-        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
 
 
 def detect(env: Mapping[str, str] | None = None, fd_in: int = 0, fd_out: int = 1, run: Run = run_cmd) -> Terminal:
@@ -2824,6 +2889,7 @@ CATALOGUE: Final[Sequence[tuple[str, str, str]]] = (     # what a tool can call:
     ("cell_size()", "a cell's height and width in pixels", ""),
     ("Prompt(keys, labels)", "one key, no Enter: house labels, groups, marks, w writes, ⎋ back", ""),
     ("drop_pending(fd)", "typed-ahead keys and late replies dropped before a question", ""),
+    ("settle(fd)", "a late answer read before another program gets the terminal", ""),
     ("line(prompt, value)", "one line edited in place: Tab completes from choices, ⎋", ""),
     ("widen(term, cols)", "the window made at least COLS wide", "widen 120"),
     ("Busy(text)", "a scanner beside slow work, then its result and time", "busy 3"),
@@ -3669,17 +3735,18 @@ def t_typed_ahead(t: T) -> None:
 def t_unanswered(t: T) -> None:
     # the real case (my-rollout run logs, December 2026): XTVERSION and OSC 10 were read, the cursor reports and
     # DA1 came after ask() had ended, in front of the next answer: '> ^[[9;1R^[[9;3R^[[?64;1;2;4;6;17;18;21;22;52cgo'
-    named = b"\x1bP>|iTerm2 3.7.9\x1b\\"
-    fake = FakeTerminal({DA1: [b"\x1b[?64;1;2c", b"\x1b[?64;1;2c"]}, late=1.5)
+    named, da1 = b"\x1bP>|iTerm2 3.7.9\x1b\\", b"\x1b[?64;1;2c"
+    fake = FakeTerminal({DA1: [da1, da1, da1]}, late=1.0)
     real = os.read
     UNANSWERED.clear()
     try:
         os.write(fake.master, named + b"n")
-        ask(XTVERSION + DA1, DA1_ANSWER, fake.slave, fake.slave, wait=0.1)
+        whole = ask(XTVERSION + DA1, DA1_ANSWER, fake.slave, fake.slave, wait=0.1)
+        waited_on = list(UNANSWERED)
+        os.write(fake.master, b"n")
+        ask(DA1, DA1_ANSWER, fake.slave, fake.slave, wait=0.1)
         late = list(UNANSWERED)
         UNANSWERED.clear()
-        time.sleep(1.6)
-        drop_pending(fake.slave, 0)
         ask(DA1, DA1_ANSWER, fake.slave, fake.slave, wait=5.0)
         answered = list(UNANSWERED)
         os.write(fake.master, b"x")
@@ -3691,13 +3758,78 @@ def t_unanswered(t: T) -> None:
         UNANSWERED.clear()
         TYPED_AHEAD.clear()
         fake.close()
+    t.check("a terminal that began to answer is waited for: its late DA1 read, no record",
+            (whole, waited_on) == (named + da1, []), repr((whole, waited_on)))
     t.check("an answer after the wait: time up, the seconds, the replies that came and nothing typed",
-            [(u.why, u.replies) for u in late] == [("time up", named)] and 0.1 <= late[0].waited < 1.5, repr(late))
+            [(u.why, u.replies) for u in late] == [("time up", b"")] and 0.1 <= late[0].waited < 1.0, repr(late))
     said = Unanswered(2.004, "time up", b"\x1b[9;1R").said()
     t.check("said in a line", said == r"the terminal's answer missing after 2.00 s (time up); came: b'\x1b[9;1R'", said)
     t.check("an answer in time leaves no record", not answered, repr(answered))
     t.check("an empty read: named so, at once", [u.why for u in empty] == ["empty read"] and empty[0].waited < 2,
             repr(empty))
+
+
+def left_unread(fd: int, wait: float) -> bytes:
+    """What the next reader of the terminal FD gets within WAIT seconds, a line not ended too, as a shell reads."""
+    with _unechoed(fd, lines=False):
+        return read_within(fd, 1000, wait)
+
+
+def t_owed(t: T) -> None:
+    # the real case (my-rollout, December 2026): the run's last act asks the terminal, the answer comes after the
+    # wait and the run's end, and the shell's prompt holds it: "^[[41;3R#"
+    da1 = b"\x1b[?64;1;2;4;6;17;18;21;22;52c"
+    here = os.path.dirname(os.path.realpath(__file__))
+    asks = f"import sys; sys.path.insert(0, {here!r}); import my_term as m; m.ask(m.DA1, m.DA1_ANSWER, wait=0.1)"
+    for how, end in (("ended", ""), ("ended by an error", "; raise SystemExit(3)"),
+                     ("replaced by another program after settle()",
+                      "; import os; m.settle(0); os.execv('/usr/bin/true', ['true'])")):
+        fake = FakeTerminal({DA1: [da1]}, late=0.7)
+        subprocess.run([sys.executable, "-I", "-S", "-c", asks + end], stdin=fake.slave, stdout=fake.slave,
+                       timeout=60, check=False)
+        left = left_unread(fake.slave, 1.0)
+        seen = fake.close()
+        t.check(f"a tool {how} before the answer came: nothing of it left to the next reader, nor echoed",
+                left == b"" and b"^[" not in seen and DA1 in seen, repr((left, seen)))
+    fake = FakeTerminal({DA1: [da1, b"\x1b[?2c"]}, late=0.7)
+    try:
+        ask(DA1, DA1_ANSWER, fake.slave, fake.slave, wait=0.1)
+        os.write(fake.master, b"y")
+        second = ask(DA1, DA1_ANSWER, fake.slave, fake.slave, wait=5.0)
+        kept = bytes(TYPED_AHEAD)
+        TYPED_AHEAD.clear()
+        OWED[fake.slave] = Owed(DA1_ANSWER, time.monotonic() + 5.0, os.getpid())
+        timer = threading.Timer(0.6, os.write, (fake.master, da1))
+        timer.start()
+        drop_pending(fake.slave)
+        timer.join()
+        dropped = left_unread(fake.slave, 0.2)
+        OWED[fake.slave] = Owed(DA1_ANSWER, time.monotonic() + 0.3, os.getpid())
+        start = time.monotonic()
+        settle(fake.slave)
+        silent = time.monotonic() - start
+        OWED[fake.slave] = Owed(DA1_ANSWER, time.monotonic() - 1.0, os.getpid())
+        os.write(fake.master, da1)
+        time.sleep(0.1)
+        settle(fake.slave)
+        after_end = left_unread(fake.slave, 0.2)
+        owed = dict(OWED)
+        OWED[fake.slave] = Owed(DA1_ANSWER, time.monotonic() + 5.0, os.getpid() + 1)
+        start = time.monotonic()
+        settle(fake.slave)
+        forked = time.monotonic() - start
+    finally:
+        OWED.clear()
+        UNANSWERED.clear()
+        TYPED_AHEAD.clear()
+        fake.close()
+    t.check("the next question gets its own answer, not the late one of the question before; a key typed is kept",
+            (second, kept) == (b"\x1b[?2c", b"y"), repr((second, kept)))
+    t.check("drop_pending() waits for an answer still owed", dropped == b"", repr(dropped))
+    t.check("a terminal that never answers is given up at its time", 0.3 <= silent < 3, repr(silent))
+    t.check("an answer already there after that time is read all the same", after_end == b"", repr(after_end))
+    t.check("nothing is owed any more", not owed, repr(owed))
+    t.check("a fork owes nothing of what its parent asked", forked < 3, repr(forked))
 
 
 def t_drop_pending(t: T) -> None:
@@ -5619,6 +5751,7 @@ TESTS: Final[Sequence[tuple[str, Callable[[T], None]]]] = (
     ("prompt: read(fresh=True) takes only a key typed after the line was drawn", t_prompt_fresh),
     ("prompt: read(fresh=True) on a terminal gone meanwhile is the end of the input", t_prompt_fresh_gone),
     ("ask: ended without the answer, a record says how long and why", t_unanswered),
+    ("ask: an answer that comes after a tool ended is not left to the shell", t_owed),
     ("picture answer: iTerm2's ESC _G...ESC \\ is no key, in a prompt and the editor", t_picture_answer),
     ("show: clear_images deletes every picture drawn", t_clear_images),
     ("wake: Prompt's reader returns WOKE for a readable wake fd, keys first", t_wake),
