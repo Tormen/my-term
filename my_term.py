@@ -1684,14 +1684,16 @@ class Write:
 
 def edit(what: str, keep_dir: str, text: str = "", images: Sequence[str] = (), info: str = "", editor: str = "",
          stdin: TextIO | None = None, stdout: TextIO | None = None, *,
-         highlight: Sequence[Highlight] = ()) -> Edited | None:
+         highlight: Sequence[Highlight] = (), start_line: int | None = None) -> Edited | None:
     """Free text written at the terminal -- an answer, a note -- with images
     pasted into it: the text and its images, or None when it was thrown away.
 
-    TEXT (and its IMAGES, the Nth for `[image N]` in it) is there to edit at
-    the start. My own editor, unless EDITOR is given, takes the whole window
-    in the alternate screen (Frame, restoring the screen before it when it
-    ends): INFO (when given) on top, drawn by render() at the window's width
+    TEXT (and its IMAGES, the Nth for `[image N]` in it) is there to edit.
+    START_LINE counts from 1 in TEXT and is clamped to its first or last
+    line. My own editor, unless EDITOR is given, puts the cursor at the
+    start of that line, or at the end of TEXT when omitted. It takes the
+    whole window in the alternate screen (Frame, restoring the screen
+    before it when it ends): INFO (when given) on top, drawn by render() at the window's width
     (bold headings without `#`, indented sections, hanging bullets, plain
     code, thin-line tables) and scrolled on its own (Ctrl+U/D half-page,
     Ctrl+B/F or Shift/Alt/Ctrl+PgUp/PgDn page, Shift/Alt/Ctrl+↑/↓ line) when
@@ -1720,10 +1722,10 @@ def edit(what: str, keep_dir: str, text: str = "", images: Sequence[str] = (), i
 
     EDITOR (a command, 'vim'): a temp file opened in it -- WHAT, INFO (the
     whole item) and the images as '# ' lines on top, EDIT_MARKER under
-    them, TEXT below, ready to type on the first line below the marker (vim
-    and nvim there in insert mode, nano and emacs there: EDITOR_START, by
-    the command's name); after it the lines below the marker are the text (the
-    marker gone: the whole file), a line wholly an image's path
+    them, TEXT below, ready to type on START_LINE or the first line below
+    the marker when omitted (vim and nvim in insert mode, nano and emacs:
+    EDITOR_START, by the command's name). After editing, the lines below
+    the marker are the text (marker gone: the whole file), a line wholly an image's path
     `[image N]`. The editor ending non-zero (vim's :cq) throws it away.
     Input that is no terminal: all of it is the text, a line wholly an
     image's path `[image N]`.
@@ -1735,13 +1737,15 @@ def edit(what: str, keep_dir: str, text: str = "", images: Sequence[str] = (), i
     back however this ends."""
     rules = _compile_highlights(highlight)
     src = sys.stdin if stdin is None else stdin
+    if start_line is not None:
+        start_line = max(1, min(start_line, text.count("\n") + 1))
     if editor:
-        return _edit_external(editor, what, keep_dir, text, images, info)
+        return _edit_external(editor, what, keep_dir, text, images, info, start_line)
     if not src.isatty():
         kept = list(images)
         return _finished(_image_lines(src.read().replace("\r\n", "\n"), kept, keep_dir), kept)
     return _Editor(what, keep_dir, text, images, info, src, sys.stdout if stdout is None else stdout,
-                   highlights=rules).run()
+                   highlights=rules, start_line=start_line).run()
 
 
 def _finished(text: str, images: Sequence[str]) -> Edited:
@@ -1774,17 +1778,18 @@ def _image_lines(text: str, images: list[str], keep_dir: str) -> str:
 
 
 def _edit_external(editor: str, what: str, keep_dir: str, text: str, images: Sequence[str],
-                   info: str) -> Edited | None:
+                   info: str, start_line: int | None) -> Edited | None:
     """edit() in EDITOR: see there."""
     head = [what, *(info.split("\n") if info else ()), *(f"[image {n}]: {p}" for n, p in enumerate(images, 1))]
+    header = "\n".join([*(f"# {x}".rstrip() for x in head), EDIT_MARKER]) + "\n"
     fd, path = tempfile.mkstemp(prefix=f"{NAME}-edit.", suffix=".md")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write("\n".join([*(f"# {x}".rstrip() for x in head), EDIT_MARKER, text]) + "\n")
+            fh.write(header + text + "\n")
         try:
             argv = shlex.split(editor)
             start = EDITOR_START.get(os.path.basename(argv[0]), ()) if argv else ()
-            line = len(head) + 2                                # the first line below EDIT_MARKER
+            line = header.count("\n") + (start_line or 1)
             rc = subprocess.run([*argv, *(a.format(line=line) for a in start), path], check=False).returncode
         except (OSError, ValueError) as e:
             raise Err("006", f"EDITOR {editor!r}: {getattr(e, 'strerror', None) or e}") from e
@@ -1841,11 +1846,12 @@ class _Editor:
     last row kept free for vi's command line and messages."""
 
     def __init__(self, what: str, keep_dir: str, text: str, images: Sequence[str], info: str, stdin: TextIO,
-                 stdout: TextIO, highlights: Sequence[_CompiledHighlight] = ()) -> None:
+                 stdout: TextIO, highlights: Sequence[_CompiledHighlight] = (), *,
+                 start_line: int | None = None) -> None:
         self.what, self.keep_dir, self.info, self.out = what, keep_dir, info, stdout
         self.fd = stdin.fileno()
         self.lines = text.split("\n")
-        self.row, self.col = len(self.lines) - 1, len(self.lines[-1])
+        self.row, self.col = (len(self.lines) - 1, len(self.lines[-1])) if start_line is None else (start_line - 1, 0)
         self.images = list(images)
         self.highlights = tuple(highlights)
         self.vi = False
@@ -5847,7 +5853,8 @@ def t_view_highlight(t: T) -> None:
 
 def edit_on_pty(t: T, feed: Sequence[bytes], rows: int = 24, columns: int = 80, text: str = "",
                 images: Sequence[str] = (), waits: Sequence[float] = (),
-                info: str = "", highlight: Sequence[Highlight] = ()) -> tuple[Edited | None | BaseException, str]:
+                info: str = "", highlight: Sequence[Highlight] = (), *,
+                start_line: int | None = None) -> tuple[Edited | None | BaseException, str]:
     """edit() on a fake terminal ROWS by COLUMNS, FEED typed into it a part
     at a time, each after its WAITS (80 ms where none is given): what it
     gave back -- or raised -- and all it wrote."""
@@ -5860,7 +5867,7 @@ def edit_on_pty(t: T, feed: Sequence[bytes], rows: int = 24, columns: int = 80, 
     def run() -> None:
         try:
             got.append(edit("an answer", os.path.join(t.tmp, "keep"), text, images, info=info,
-                            stdin=stdin, stdout=stdout, highlight=highlight))
+                            stdin=stdin, stdout=stdout, highlight=highlight, start_line=start_line))
         except (Exception, KeyboardInterrupt) as e:     # noqa: BLE001 -- the test reads what it raised
             got.append(e)
     worker = threading.Thread(target=run, daemon=True)
@@ -6113,6 +6120,25 @@ def t_edit_window(t: T) -> None:
             and all(cells(r) <= 19 for r in screen), repr(screen))
 
 
+def t_edit_start_line(t: T) -> None:
+    lines = [f"line {n}" for n in range(1, 301)]
+    lines[119] = "## Design to edit"
+    text = "\n".join(lines)
+    rows, columns = 10, 60
+    for start_line, row, col in ((120, 119, 0), (1, 0, 0), (400, 299, 0), (None, 299, len(lines[-1]))):
+        got, seen = edit_on_pty(t, [b"> \x13"], rows=rows, columns=columns, text=text,
+                                info="Edit the selected design.", start_line=start_line)
+        first_draw = re.search(r"\x1b\[J\x1b\[\d+;\d+H", seen)
+        screen = Screen(rows, columns).feed(seen[:first_draw.end()]) if first_draw else Screen(rows, columns)
+        t.check(f"start_line={start_line}: initial cursor on line {row + 1}, column {col + 1}",
+                screen.lines()[screen.row] == lines[row] and screen.col == col,
+                repr((screen.lines(), screen.row, screen.col)))
+        line = lines[row]
+        expected = "\n".join([*lines[:row], line[:col] + "> " + line[col:], *lines[row + 1:]])
+        t.check(f"start_line={start_line}: typing immediately edits line {row + 1}", got == Edited(expected, ()),
+                repr(got if not isinstance(got, Edited) else got.text.split("\n")[row]))
+
+
 def t_edit_info(t: T) -> None:
     # the real case: a question with bold headings, inline code, bullet list and a Markdown table as info=
     item = (
@@ -6207,6 +6233,15 @@ def t_edit_external(t: T) -> None:
     t.check("vim: opened on the first line below the marker, in insert mode", len(argv) == 3
             and argv[1] == "+startinsert" and 2 <= n <= len(lines) and lines[n - 2] == EDIT_MARKER
             and lines[n - 1] == "before", repr((argv, lines)))
+    got = edit("an answer", t.tmp, "first\nsecond\nthird", info="item\ndetails",
+               editor=shlex.quote(vim), start_line=2)
+    with open(argv_seen, encoding="utf-8") as fh:
+        argv = fh.read().splitlines()
+    with open(seen, encoding="utf-8") as fh:
+        lines = fh.read().splitlines()
+    t.check("vim: start_line is relative to the editable text, after the header and marker",
+            argv[:2] == ["+6", "+startinsert"] and lines[5] == "second" and got == Edited("first\nsecond\nthird", ()),
+            repr((argv, lines, got)))
     t.check("the editor ending non-zero: thrown away", edit("x", t.tmp, editor="sh -c 'exit 1' sh") is None)
     try:
         edit("x", t.tmp, editor="no-such-editor-here")
@@ -6970,6 +7005,7 @@ TESTS: Final[Sequence[tuple[str, Callable[[T], None]]]] = (
     ("edit: vi keys, ZQ, :wq :x :q!, Ctrl-C", t_edit_vi),
     ("edit: vi's command line and messages stand on the last row without moving the text", t_edit_status_line),
     ("edit: a small window wraps and scrolls", t_edit_window),
+    ("edit: start line in a 300-line document", t_edit_start_line),
     ("edit: full-screen info= rendered as Markdown, scrolled on its own, 200 lines leave 5 to write", t_edit_info),
     ("edit: in an external editor", t_edit_external),
     ("edit: input that is no terminal", t_edit_pipe),

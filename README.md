@@ -283,18 +283,20 @@ if got is not None:              # None: thrown away (ZQ or :q!, or the editor e
   previous match, empty Enter repeats, `Esc` cancels or clears highlights); `q` or `Q` quits; `Ctrl+C` raises
   `KeyboardInterrupt`. Window resizes re-render at the new width. When stdin or stdout is no terminal, the rendered
   lines are printed to stdout.
-- **`edit(what, keep_dir, text="", images=(), info="", editor="", *, highlight=())` -> `Edited | None`**: free text
-  written at the terminal, images pasted into it. `Edited.text` holds each image as `[image N]`, `Edited.images`
+- **`edit(what, keep_dir, text="", images=(), info="", editor="", *, highlight=(), start_line=None)` -> `Edited | None`**:
+  free text written at the terminal, images pasted into it. `Edited.text` holds each image as `[image N]`, `Edited.images`
   the files, the Nth for `[image N]`; `None`: thrown away. `text` and `images` are there to edit at the start.
   `highlight`, the same `(pattern, style)` sequence as `view()`, colours every non-empty match live after each key,
   across wrapped rows too, and is never part of the text returned.
+  `start_line=120` starts on line 120 of `text`; line numbers start at 1 and are clamped to the text's bounds.
   - My own editor (`editor=""`): full screen in `Frame()` (the screen before it is back when it ends). `info`
     (when given) stands on top, drawn by `render()` at the window's width and scrolled on its own (`Ctrl+U`/`D`
     half-page, `Ctrl+B`/`F` or `Shift`/`Alt`/`Ctrl`+`PgUp`/`PgDn` page, `Shift`/`Alt`/`Ctrl`+`↑`/`↓` line) when
     longer than its part, never part of the text; below a divider stand `what` and the keys, below that the
     text to write (at least 5 lines kept for writing even on a long `info`), and the window's last row is kept
     free for vi's `:` command line and messages (as in vim, so typing `:wq` or adding an image moves no line of
-    the text) -- a line wider than the window wraps, a text taller than it scrolls. Arrows, Home, End, PgUp,
+    the text) -- a line wider than the window wraps, a text taller than it scrolls. The cursor starts in column 1 of
+    `start_line`, or at the end of `text` when omitted. Arrows, Home, End, PgUp,
     PgDn, Backspace and Delete, across lines too; Enter breaks a line, Tab types four spaces. **Ctrl+S saves**,
     **Ctrl+C** raises `KeyboardInterrupt` as `Prompt` does. **Esc** gives a few vi keys: `h j k l 0 $ x dd`,
     `i a A I o O` back to writing, `ZZ`, `:wq` or `:x` saves, `ZQ` or `:q!` throws the text away (a `:` command
@@ -310,8 +312,9 @@ if got is not None:              # None: thrown away (ZQ or :q!, or the editor e
     puts it there; at the end, the working folder again.
   - `editor="vim"` (any command): a temp file opened in it -- `what`, `info` (the whole item) and the images as
     `# ` lines on top, then the line `# ---- write below this line: the lines above it are left out ----`, then
-    `text`, ready to type on the first line below that line (vim and nvim there in insert mode, nano and emacs
-    there: `EDITOR_START`, by the command's name). After it, the lines below that line are the text (that line deleted: the whole file), a line wholly
+    `text`. Vim, nvim, nano and emacs receive `+LINE` for `start_line`, offset by the header, or for the
+    first editable line when omitted. Vim and nvim enter insert mode. After editing, the lines below the
+    marker are the text (marker deleted: the whole file), a line wholly
     an image's path is `[image N]`; the editor ending non-zero (vim's `:cq`) throws it away. A command that is
     not there: `Err` 006.
   - Input that is no terminal (a pipe, a `StringIO`): all of it is the text, a line wholly an image's path
