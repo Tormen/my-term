@@ -2,6 +2,8 @@
 # launcher: the lines outside every definition (the dispatch) -- the tests that run my_term.py as a program
 launcher	cli: --version, errors, show	runs my_term.py as a program
 launcher	cli: --run-tests --list and --titles, as the commit gate asks them	runs my_term.py as a program
+launcher	cli: key, line and secret on a pty and without a terminal	runs my_term.py as a program
+launcher	shell: my-term.sh key, line, secret, w and b, fallback and no terminal	runs my_term.py through my-term.sh
 launcher	catalogue: no argument, README	runs my_term.py as a program
 launcher	render: sample from a shell	runs my_term.py as a program
 launcher	shipped alone: tests of the files beside my_term.py say they could not see them	runs my_term.py as a program

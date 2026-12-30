@@ -1098,6 +1098,81 @@ class _Line(_Keys):
         self.out.flush()
 
 
+def secret(prompt: str, stdin: TextIO | None = None, stdout: Writes | None = None) -> str:
+    """PROMPT, a hidden line read without echo: the line typed, never shown.
+
+    On a terminal each printable character is added to the line without
+    echoing anything; Backspace deletes the last character, Ctrl-U clears
+    the line, Enter ends it, Ctrl-C raises KeyboardInterrupt and Ctrl-D or
+    the end of the input raises EOFError. Control strings (terminal replies)
+    and non-printable keys are ignored; the typed text is never written to
+    MY_TERM_RECORD. The terminal mode is restored on every return or
+    exception. Input that is no terminal reads one line from STDIN, raising
+    EOFError at the end of the input."""
+    if not prompt.isprintable():
+        raise ValueError("prompt must be printable")
+    source = sys.stdin if stdin is None else stdin
+    out = sys.stdout if stdout is None else stdout
+    if source.isatty():
+        return _Secret(prompt, source, out).run()
+    out.write(prompt + "\n")
+    out.flush()
+    got = source.readline()
+    if not got:
+        raise EOFError("input closed")
+    return got.rstrip("\n").rstrip("\r")
+
+
+class _Secret(_Keys):
+    """secret() on a terminal: reads a line with echo off and never records it."""
+
+    def __init__(self, prompt: str, stdin: TextIO, out: Writes) -> None:
+        super().__init__(stdin)
+        self.prompt, self.out = prompt, out
+        self.fd = stdin.fileno()
+
+    def _byte(self, wait: float | None, wake: int | None = None) -> bytes | None:
+        """Read one byte without passing it to recorded() so secrets never hit MY_TERM_RECORD."""
+        if TYPED_AHEAD:
+            byte = bytes(TYPED_AHEAD[:1])
+            del TYPED_AHEAD[:1]
+            return byte
+        fd = self._in().fileno()
+        ready = select.select([fd] if wake is None else [fd, wake], [], [], wait)[0]
+        if not ready:
+            return None
+        if fd not in ready:
+            return WOKE
+        return os.read(fd, 1)
+
+    def run(self) -> str:
+        saved, _ = key_mode(self.fd)
+        chars: list[str] = []
+        try:
+            self.out.write(self.prompt)
+            self.out.flush()
+            while True:
+                got = self._key(self._byte(None) or b"")
+                if got is None:
+                    continue
+                key, said = got
+                if key == KEY_RETURN:
+                    break
+                if key in ("\x7f", "\x08"):
+                    if chars:
+                        chars.pop()
+                elif key == "\x15":
+                    chars.clear()
+                elif key == said and len(key) == 1 and key.isprintable():
+                    chars.append(key)
+        finally:
+            self.out.write("\n")
+            self.out.flush()
+            with contextlib.suppress(termios.error):
+                termios.tcsetattr(self.fd, termios.TCSADRAIN, saved)
+        return "".join(chars)
+
+
 # -------------------------------------------------------------------------
 # an image pasted
 # -------------------------------------------------------------------------
@@ -1579,16 +1654,17 @@ def edit(what: str, keep_dir: str, text: str = "", images: Sequence[str] = (), i
     code, thin-line tables) and scrolled on its own (Ctrl+U/D half-page,
     Ctrl+B/F or Shift/Alt/Ctrl+PgUp/PgDn page, Shift/Alt/Ctrl+↑/↓ line) when
     longer than its part, never part of the text; WHAT and the keys in a band
-    below it, and the text to write below that (at least EDIT_MIN_ROWS lines
-    kept for writing even on a long INFO) -- a line wider than the window
-    wraps, a text taller than it scrolls.
+    below it, the text to write below that (at least EDIT_MIN_ROWS lines kept
+    for writing even on a long INFO), and the window's last row kept free for
+    vi's `:` command line and messages (so nothing moves when it fills) -- a
+    line wider than the window wraps, a text taller than it scrolls.
     Arrows, Home, End, PgUp, PgDn, Backspace and Delete, across lines too;
     Esc gives a few vi keys (EDIT_VI_HINT). Ctrl+S saves (vi: ZZ, :wq, :x),
     vi's ZQ or :q! throws the text away (None), Ctrl+C raises KeyboardInterrupt as Prompt
     does. A paste (bracketed) is taken whole when it ends, nothing drawn
     while it comes in: wholly an image -- its path first, else its base64
-    (image_from, into KEEP_DIR) -- it is `[image N]` at the cursor, said in
-    the band above; a path on another machine is said there, with what to
+    (image_from, into KEEP_DIR) -- it is `[image N]` at the cursor, said on
+    the last row; a path on another machine is said there, with what to
     do instead; anything else is text, its line breaks kept. A line that is
     wholly an image's path when Enter ends it becomes `[image N]` too, and
     Backspace right after a `[image N]` takes it out whole. While it runs
@@ -1702,7 +1778,7 @@ def _spans(line: str, width: int, indent: int = 0) -> list[tuple[int, int]]:
 
 
 def _image_said(got: Pasted) -> str:
-    """The image GOT, as the band says it: its name, a PNG's pixels, its size, how it came."""
+    """The image GOT, as the last row says it: its name, a PNG's pixels, its size, how it came."""
     with open(got.path, "rb") as fh:
         size = png_size(fh.read(24))
     kb = max(1, round(os.path.getsize(got.path) / 1024))
@@ -1713,7 +1789,8 @@ def _image_said(got: Pasted) -> str:
 class _Editor:
     """edit()'s own editor on a terminal, full screen in Frame(): INFO on
     top rendered as Markdown at the window's width and scrolled on its own,
-    then a divider, a band of WHAT and the keys, and the text below it."""
+    then a divider, a band of WHAT and the keys, the text below it, and the
+    last row kept free for vi's command line and messages."""
 
     def __init__(self, what: str, keep_dir: str, text: str, images: Sequence[str], info: str, stdin: TextIO,
                  stdout: TextIO) -> None:
@@ -1723,7 +1800,7 @@ class _Editor:
         self.row, self.col = len(self.lines) - 1, len(self.lines[-1])
         self.images = list(images)
         self.vi = False
-        self.said = ""              # the band's message: the image added last, a path from elsewhere
+        self.said = ""              # the last row's message: the image added last, a path from elsewhere
         self.first = ""             # vi: the first key of two (d, Z)
         self.command: str | None = None     # vi: the command typed after ':', None outside one
         self.seq = ""               # an escape sequence coming in
@@ -1830,18 +1907,19 @@ class _Editor:
 
     def _draw(self) -> None:
         """The whole window redrawn in place: INFO (when given) on top with its
-        divider, then the band, then as many of the text's rows as the rest
-        holds around the cursor; the cursor put where it edits."""
+        divider, then the band (WHAT and the keys), then as many of the text's
+        rows as the rest holds around the cursor, and on the last row vi's
+        command line or the last message (kept free so nothing moves when it
+        fills); the cursor put where it edits, or on the command line."""
         columns, rows = self._size()
         width = columns - 1                     # never the last column: no terminal wraps a row on its own
-        band = [
-            paint(cut(self.what, width), "bold"), paint(cut(EDIT_VI_HINT if self.vi else EDIT_HINT, width), "dim"),
-            *([cut(":" + self.command, width)] if self.command is not None else
-              [cut(self.said, width)] if self.said else ())]
+        band = [paint(cut(self.what, width), "bold"), paint(cut(EDIT_VI_HINT if self.vi else EDIT_HINT, width), "dim")]
+        bottom = (cut(":" + self.command, width) if self.command is not None else
+                  cut(self.said, width) if self.said else "")
         info_lines = self._info_lines(width)
         top_rows: list[str] = []
-        if info_lines and rows - len(band) - 1 >= 2:
-            avail = rows - len(band) - 1
+        if info_lines and rows - len(band) - 2 >= 2:
+            avail = rows - len(band) - 2        # 1 for the divider, 1 for the bottom row
             reserve = min(max(EDIT_MIN_ROWS, avail // 3), avail - 1)
             info_room = min(len(info_lines), avail - reserve)
             text_room = avail - info_room
@@ -1857,7 +1935,7 @@ class _Editor:
             top_rows = [*info_lines[self.info_top:self.info_top + info_room], divider]
         else:
             self.info_room = 0
-            text_room = max(1, rows - len(band))
+            text_room = max(1, rows - len(band) - 1)
         shown: list[tuple[int, int, int]] = []  # the text's rows: its line, first character, the one after its last
         cur, col = 0, 0
         for i, line in enumerate(self.lines):
@@ -1866,9 +1944,14 @@ class _Editor:
                     cur, col = len(shown), cells(line[start:self.col])
                 shown.append((i, start, stop))
         self.top = min(max(self.top, cur - text_room + 1), cur, max(0, len(shown) - text_room))
-        out = top_rows + band + [self.lines[i][a:b] for i, a, b in shown[self.top:self.top + text_room]]
-        target_row = len(top_rows) + len(band) + (cur - self.top) + 1
-        target_col = col + 1
+        text_rows = [self.lines[i][a:b] for i, a, b in shown[self.top:self.top + text_room]]
+        text_rows.extend("" for _ in range(text_room - len(text_rows)))
+        out = [*top_rows, *band, *text_rows, bottom]
+        if self.command is not None:
+            target_row, target_col = rows, cells(bottom) + 1
+        else:
+            target_row = len(top_rows) + len(band) + (cur - self.top) + 1
+            target_col = col + 1
         body = "\r\n".join(ln + "\x1b[K" for ln in out)
         self._write(f"\x1b[H{body}\x1b[J\x1b[{target_row};{target_col}H")
 
@@ -2001,7 +2084,7 @@ class _Editor:
         return None
 
     def _command_key(self, key: str) -> Outcome | None:
-        """KEY on vi's command line, shown in the band: Return runs what was
+        """KEY on vi's command line, shown on the last row: Return runs what was
         typed after ':' (EDIT_COMMANDS; anything else is said there), Esc or
         Backspace past the ':' leaves it -- both back to the vi keys."""
         command = self.command or ""
@@ -2060,7 +2143,7 @@ class _Editor:
             self.lines[self.row:self.row + 2] = [self.lines[self.row] + line]
 
     def _pasted(self, text: str) -> None:
-        """A paste, whole: an image at the cursor as `[image N]`, said in the band; else text."""
+        """A paste, whole: an image at the cursor as `[image N]`, said on the last row; else text."""
         text = text.replace("\r\n", "\n").replace("\r", "\n")
         got = image_from(text.strip(), self.keep_dir) if text.strip() else None
         if got is None:
@@ -2251,6 +2334,47 @@ def tag(text: str, how: Tag) -> str:
 def plain(text: str) -> str:
     """TEXT without its escape codes."""
     return ESCAPE.sub("", text)
+
+
+WHERE_WIDTH: Final = 75                 # default max width for where(): fits a narrow terminal and a chat block
+
+
+def where(who: str, host: str, runnable: bool, why: str = "", *, key: str = "r",
+          width: int = WHERE_WIDTH, term: Terminal | None = None) -> str:
+    """One line naming WHO @ HOST and whether it can be run from here, in
+    at most WIDTH cells (default 75). RUNNABLE true: `[r] runs it from here`
+    (KEY empty: `runs from here`; WHY, if given, appended after `: `).
+    RUNNABLE false: `not from here`, with `: WHY` when WHY is given. Empty
+    WHO or HOST is shown as `?`; newlines and extra spaces are collapsed to
+    one line. With TERM on a terminal, WHO @ HOST is bold and the status is
+    marked `ok` / `check` through Terminal.mark() (never in the terminal's
+    own text colour); without TERM or in a pipe, plain text."""
+    width = max(width, 1)
+    user = " ".join(plain(who).split()) or "?"
+    machine = " ".join(plain(host).split()) or "?"
+    reason = " ".join(plain(why).split())
+    clean_key = plain(key)
+    shown_key = KEY_NAMES.get(clean_key, " ".join(clean_key.split()))
+    if runnable:
+        head = f"[{shown_key}] runs it from here" if shown_key else "runs from here"
+    else:
+        head = "not from here"
+    status = f"{head}: {reason}" if reason else head
+    place = f"{user} @ {machine}"
+    sep = " -- "
+    level: Light = "ok" if runnable else "check"
+    if cells(place) + cells(sep) + cells(status) <= width:
+        if term is not None and term.at_terminal:
+            return f"{paint(place, 'bold')}{sep}{term.mark(status, level)}"
+        return f"{place}{sep}{status}"
+    room = width - cells(place) - cells(sep)
+    if room >= 1:
+        shown_status = cut(status, room)
+        if term is not None and term.at_terminal:
+            return f"{paint(place, 'bold')}{sep}{term.mark(shown_status, level)}"
+        return f"{place}{sep}{shown_status}"
+    whole = cut(f"{place}{sep}{status}", width)
+    return paint(whole, "bold") if term is not None and term.at_terminal else whole
 
 
 @dataclass(frozen=True)
@@ -2882,7 +3006,8 @@ DOUBLE_HEIGHT: Final = "\x1b#3double height: two rows tall here?\n\x1b#4double h
 
 USAGE: Final = f"usage: {NAME}.py [-h] [--version] [--run-tests [<filter> | --list | --titles <FILE>]]\n" \
                     "                  [kind | show <PNG> | widen <COLUMNS> | busy <SECONDS> | sample |\n" \
-                    "                  view [<FILE>] | edit [<EDITOR>] | record <FIXTURE>]"
+                    "                  view [<FILE>] | edit [<EDITOR>] | record <FIXTURE> |\n" \
+                    "                  key <KEYS> [<QUESTION>] | line <PROMPT> [<VALUE>] | secret <PROMPT>]"
 CATALOGUE: Final[Sequence[tuple[str, str, str]]] = (     # what a tool can call: its call, what it gives, its demo
     ("detect()", "the terminal (iTerm2, ShellFish, other), directly or in tmux", "kind"),
     ("Terminal.draws()", "whether an image is drawn here", "kind"),
@@ -2891,6 +3016,7 @@ CATALOGUE: Final[Sequence[tuple[str, str, str]]] = (     # what a tool can call:
     ("drop_pending(fd)", "typed-ahead keys and late replies dropped before a question", ""),
     ("settle(fd)", "a late answer read before another program gets the terminal", ""),
     ("line(prompt, value)", "one line edited in place: Tab completes from choices, ⎋", ""),
+    ("secret(prompt)", "one hidden line: typed text never shown", ""),
     ("widen(term, cols)", "the window made at least COLS wide", "widen 120"),
     ("Busy(text)", "a scanner beside slow work, then its result and time", "busy 3"),
     ("Frame()", "a full-screen view: alternate screen, clear(), left on exit", ""),
@@ -2899,6 +3025,7 @@ CATALOGUE: Final[Sequence[tuple[str, str, str]]] = (     # what a tool can call:
     ("paint(text, how)", "red, yellow, green, dim, bold or italic", "sample"),
     ("tag(text, how)", "a light-purple or dark-purple fill, its text readable on it", "sample"),
     ("Terminal.mark(text, level)", "a level of PRIORITY or TRAFFIC_LIGHT, never in the text's colour", "sample"),
+    ("where(who, host, runnable)", "who @ host and whether it runs from here, in one line", "sample"),
     ("plain(text)", "the text without escape codes", ""),
     ("cells(text)", "the cells it takes: wide characters, emoji, codes", ""),
     ("image_from(text, dir)", "a pasted image (a path, base64) as a file, else None", ""),
@@ -2928,14 +3055,23 @@ from a shell it shows what it finds:
   show <PNG>    draw the PNG at the cursor, {20} cells wide -- or say why not
   widen <COLUMNS>   ask the terminal for a window that wide; rc 0 when it is
   busy <SECONDS>    the busy line with its scanner for that long, then its result
-  sample        the paints, the tags, the levels mark() draws here, and one of everything
-                render() draws, to check this terminal by eye
+  sample        the paints, the tags, the levels mark() draws here, where(), and
+                one of everything render() draws, to check this terminal by eye
   view [<FILE>]     view a Markdown file (or the sample) full screen: scroll,
                 search, q
   edit [<EDITOR>]   write a text, images pasted in -- in EDITOR ('vim') when
                 given -- then print it and its images' files
   record <FIXTURE>  edit, its input recorded into FIXTURE for --run-tests to
                 replay (replay/*.txt): a pasted image replaced by a fake PNG
+  key [--tty <PATH>] [--notes <DIR>] [--editor <CMD>] <KEYS> [<QUESTION>]
+                one key at the terminal (w writes a note and asks again, b
+                writes words and gives b), the key on stdout; rc 2 no terminal
+  line [--tty <PATH>] <PROMPT> [<VALUE>]
+                one line edited in place at the terminal, printed on stdout;
+                rc 1 Esc/Ctrl-D, rc 2 no terminal
+  secret [--tty <PATH>] <PROMPT>
+                one hidden line at the terminal (never shown), printed on
+                stdout; rc 1 Ctrl-D, rc 2 no terminal
   --run-tests [<filter>]   its tests (TAP), those whose title holds FILTER
   --run-tests --list       the run list, nothing run: title TAB function
   --run-tests --titles <FILE>   exactly the tests FILE names, a title per
@@ -2998,6 +3134,260 @@ def record(target: str) -> int:
     return 0
 
 
+CLI_KEY_ALIASES: Final[Mapping[str, str]] = {
+    "return": KEY_RETURN, "enter": KEY_RETURN, "esc": KEY_ESC, "space": " ",
+}
+CLI_KEY_OUT: Final[Mapping[str, str]] = {KEY_RETURN: "return", KEY_ESC: "esc"}
+
+
+def _open_tty(tty_path: str | None) -> tuple[TextIO, TextIO, bool]:
+    """Open the terminal for a shell prompt: (in, out, close_both). Refuses
+    when there is no terminal (Err 012, rc 2), reading nothing."""
+    if tty_path is not None:
+        try:
+            tty_in = open(tty_path, encoding="utf-8")
+        except OSError as e:
+            raise Err("012", f"{tty_path}: {e.strerror} -- no terminal", 2) from e
+        try:
+            tty_out = open(tty_path, "w", encoding="utf-8")
+        except OSError as e:
+            tty_in.close()
+            raise Err("012", f"{tty_path}: {e.strerror} -- no terminal", 2) from e
+        if not (tty_in.isatty() and tty_out.isatty()):
+            tty_in.close()
+            tty_out.close()
+            raise Err("012", f"{tty_path}: not a terminal", 2)
+        return tty_in, tty_out, True
+    if not sys.stdin.isatty():
+        raise Err("012", "no terminal", 2)
+    out = sys.stderr if sys.stderr.isatty() else sys.stdout if sys.stdout.isatty() else None
+    if out is None:
+        raise Err("012", "no terminal", 2)
+    return sys.stdin, out, False
+
+
+def _parse_key_spec(spec: str) -> tuple[tuple[str, ...], dict[str, str]]:
+    """Parse `<KEYS>` for `my_term.py key`: space-separated tokens, or
+    `|`-separated when `|` is present (so labels may hold spaces). Each
+    token is `<key>` or `<key>=<label>`; w and b are always offered."""
+    parts = [p.strip() for p in spec.split("|") if p.strip()] if "|" in spec else spec.split()
+    if not parts:
+        raise Err("013", "key: no keys given", 64)
+    keys: list[str] = []
+    labels: dict[str, str] = {}
+    for item in parts:
+        raw_key, has_label, label = item.partition("=")
+        raw_key = raw_key.strip()
+        key = CLI_KEY_ALIASES.get(raw_key.lower(), raw_key)
+        if key not in keys:
+            keys.append(key)
+        if has_label:
+            labels[key] = label.strip()
+    for house in ("w", "b"):
+        if house not in keys:
+            keys.append(house)
+    return tuple(keys), labels
+
+
+def _write_note(note_dir: str, filename: str, got: Edited) -> str:
+    """Write GOT's text (and its image paths, if any) atomically into
+    NOTE_DIR/FILENAME; return that path."""
+    os.makedirs(note_dir, exist_ok=True)
+    body = got.text
+    if got.images:
+        imgs = "\n".join(f"[image {n}]: {p}" for n, p in enumerate(got.images, 1))
+        body = f"{body}\n\n{imgs}" if body else imgs
+    target = os.path.join(note_dir, filename)
+    try:
+        fd, tmp = tempfile.mkstemp(prefix=".note.", dir=note_dir)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(body + "\n")
+        os.replace(tmp, target)
+    except OSError as e:
+        raise Err("014", f"{target}: {e.strerror}") from e
+    return target
+
+
+def _cli_edit_external(editor: str, what: str, keep_dir: str, text: str, images: Sequence[str],
+                       info: str, tty_in: TextIO, tty_out: TextIO) -> Edited | None:
+    """Run an external EDITOR connected to TTY_IN/TTY_OUT (so stdout stays clean for $(...))."""
+    head = [what, *(info.split("\n") if info else ()), *(f"[image {n}]: {p}" for n, p in enumerate(images, 1))]
+    fd, path = tempfile.mkstemp(prefix=f"{NAME}-edit.", suffix=".md")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write("\n".join([*(f"# {x}".rstrip() for x in head), EDIT_MARKER, text]) + "\n")
+        try:
+            argv = shlex.split(editor)
+            start = EDITOR_START.get(os.path.basename(argv[0]), ()) if argv else ()
+            start_line = len(head) + 2
+            rc = subprocess.run([*argv, *(a.format(line=start_line) for a in start), path],
+                                stdin=tty_in, stdout=tty_out, check=False).returncode
+        except (OSError, ValueError) as e:
+            raise Err("006", f"EDITOR {editor!r}: {getattr(e, 'strerror', None) or e}") from e
+        with open(path, encoding="utf-8") as fh:
+            lines = fh.read().split("\n")
+    finally:
+        os.unlink(path)
+    if rc != 0:
+        return None
+    if EDIT_MARKER in lines:
+        lines = lines[lines.index(EDIT_MARKER) + 1:]
+    kept = list(images)
+    return _finished(_image_lines("\n".join(lines), kept, keep_dir), kept)
+
+
+def _cli_key(args: Sequence[str]) -> int:
+    """`key [--tty <PATH>] [--notes <DIR>] [--editor <CMD>] <KEYS> [<QUESTION>]`."""
+    tty_path: str | None = None
+    notes_dir = ""
+    editor = ""
+    pos = list(args)
+    while pos and pos[0].startswith("-"):
+        flag = pos.pop(0)
+        if flag == "--":
+            break
+        if flag in ("--tty", "--notes", "--editor") and pos:
+            val = pos.pop(0)
+            if flag == "--tty":
+                tty_path = val
+            elif flag == "--notes":
+                notes_dir = val
+            else:
+                editor = val
+            continue
+        raise Err("013", f"key: unknown option {flag!r}", 64)
+    if not 1 <= len(pos) <= 2:
+        raise Err("013", "key: usage: key [--tty <PATH>] [--notes <DIR>] [--editor <CMD>] <KEYS> [<QUESTION>]", 64)
+    keys, labels = _parse_key_spec(pos[0])
+    question = pos[1] if len(pos) == 2 else ""
+    try:
+        Prompt(keys, labels)
+    except ValueError as e:
+        raise Err("013", f"key: {e}", 64) from e
+    tty_in, tty_out, close_tty = _open_tty(tty_path)
+    note_dir = notes_dir
+    prev_note: Edited | None = None
+    try:
+        if question:
+            tty_out.write(question + "\n")
+            tty_out.flush()
+        prompt = Prompt(keys, labels, stdin=tty_in, stdout=tty_out)
+        while True:
+            try:
+                chosen = prompt.read()
+            except EOFError:
+                tty_out.write("\n")
+                tty_out.flush()
+                return 1
+            except KeyboardInterrupt:
+                tty_out.write("\n")
+                tty_out.flush()
+                raise
+            if chosen in ("w", "b"):
+                tty_out.write(f"{chosen}\n")
+                tty_out.flush()
+                made_dir = not note_dir
+                if made_dir:
+                    note_dir = tempfile.mkdtemp(prefix=f"{NAME}-note.")
+                what = "your note" if chosen == "w" else "your words sending it back"
+                init_text = prev_note.text if chosen == "w" and prev_note is not None else ""
+                init_imgs = prev_note.images if chosen == "w" and prev_note is not None else ()
+                got = (_cli_edit_external(editor, what, note_dir, init_text, init_imgs, question, tty_in, tty_out)
+                       if editor else edit(what, note_dir, init_text, init_imgs, info=question,
+                                           stdin=tty_in, stdout=tty_out))
+                if got is None or not (got.text or got.images):
+                    if made_dir:
+                        with contextlib.suppress(OSError):
+                            os.rmdir(note_dir)
+                        note_dir = ""
+                    continue
+                if chosen == "w":
+                    saved_path = _write_note(note_dir, "note.txt", got)
+                    prev_note = got
+                    tty_out.write(f"    > note saved: {saved_path}\n")
+                    tty_out.flush()
+                    continue
+                saved_path = _write_note(note_dir, "back.txt", got)
+                tty_out.write(f"    > back note saved: {saved_path}\n")
+                tty_out.flush()
+                sys.stdout.write("b\n")
+                sys.stdout.flush()
+                return 0
+            assert chosen is not None
+            shown = chosen if chosen not in CLI_KEY_OUT and chosen.isprintable() else ""
+            tty_out.write(f"{shown}\n")
+            tty_out.flush()
+            sys.stdout.write(f"{CLI_KEY_OUT.get(chosen, chosen)}\n")
+            sys.stdout.flush()
+            return 0
+    finally:
+        if close_tty:
+            tty_in.close()
+            tty_out.close()
+
+
+def _cli_line(args: Sequence[str]) -> int:
+    """`line [--tty <PATH>] <PROMPT> [<VALUE>]`."""
+    tty_path: str | None = None
+    pos = list(args)
+    while pos and pos[0].startswith("-"):
+        flag = pos.pop(0)
+        if flag == "--":
+            break
+        if flag == "--tty" and pos:
+            tty_path = pos.pop(0)
+            continue
+        raise Err("013", f"line: unknown option {flag!r}", 64)
+    if not 1 <= len(pos) <= 2:
+        raise Err("013", "line: usage: line [--tty <PATH>] <PROMPT> [<VALUE>]", 64)
+    prompt_text, value = pos[0], (pos[1] if len(pos) == 2 else "")
+    if not prompt_text.isprintable():
+        raise Err("013", "line: prompt must be printable", 64)
+    tty_in, tty_out, close_tty = _open_tty(tty_path)
+    try:
+        text, how = line(prompt_text, value, stdin=tty_in, stdout=tty_out)
+    finally:
+        if close_tty:
+            tty_in.close()
+            tty_out.close()
+    if how != "enter":
+        return 1
+    sys.stdout.write(text + "\n")
+    sys.stdout.flush()
+    return 0
+
+
+def _cli_secret(args: Sequence[str]) -> int:
+    """`secret [--tty <PATH>] <PROMPT>`."""
+    tty_path: str | None = None
+    pos = list(args)
+    while pos and pos[0].startswith("-"):
+        flag = pos.pop(0)
+        if flag == "--":
+            break
+        if flag == "--tty" and pos:
+            tty_path = pos.pop(0)
+            continue
+        raise Err("013", f"secret: unknown option {flag!r}", 64)
+    if len(pos) != 1:
+        raise Err("013", "secret: usage: secret [--tty <PATH>] <PROMPT>", 64)
+    prompt_text = pos[0]
+    if not prompt_text.isprintable():
+        raise Err("013", "secret: prompt must be printable", 64)
+    tty_in, tty_out, close_tty = _open_tty(tty_path)
+    try:
+        value = secret(prompt_text, stdin=tty_in, stdout=tty_out)
+    except EOFError:
+        return 1
+    finally:
+        if close_tty:
+            tty_in.close()
+            tty_out.close()
+    sys.stdout.write(value + "\n")
+    sys.stdout.flush()
+    return 0
+
+
 def main(argv: Sequence[str]) -> int:
     """The command line: rc 0, 1 an Err, 64 a usage error."""
     args = list(argv)
@@ -3049,6 +3439,8 @@ def main(argv: Sequence[str]) -> int:
         print(" ".join(paint(how, how) if style else how for how in PAINTS))
         print(" ".join(tag(f"[{how}]", how) if style else f"[{how}]" for how in TAGS))
         print("   ".join(" ".join(term.mark(level, level) for level in scale) for scale in (PRIORITY, TRAFFIC_LIGHT)))
+        print(where("root", "box1", True, term=term))
+        print(where("alice", "box2", False, "box2 takes no ssh", term=term))
         print("\n".join(render(SAMPLE, min(shutil.get_terminal_size().columns, 100), style).lines))
         if style:
             print(DOUBLE_HEIGHT)
@@ -3077,6 +3469,12 @@ def main(argv: Sequence[str]) -> int:
         return 0
     if args[0] == "record" and len(args) == 2:
         return record(args[1])
+    if args[0] == "key":
+        return _cli_key(args[1:])
+    if args[0] == "line":
+        return _cli_line(args[1:])
+    if args[0] == "secret":
+        return _cli_secret(args[1:])
     if args[0] == "widen" and len(args) == 2 and args[1].isdigit():
         try:
             was = os.get_terminal_size(1).columns
@@ -4785,6 +5183,63 @@ def t_tag(t: T) -> None:
         t.check(f"{how}: its text reads on its fill, contrast {ratio:.1f} (WCAG AAA: 7)", ratio >= 7)
 
 
+def t_where(t: T) -> None:
+    yes = where("root", "box1", True)
+    no = where("alice", "box2", False, "box2 takes no ssh")
+    t.check("runnable with default key fits 75 columns",
+            yes == "root @ box1 -- [r] runs it from here" and cells(yes) <= 75, repr(yes))
+    t.check("not runnable with reason fits 75 columns",
+            no == "alice @ box2 -- not from here: box2 takes no ssh" and cells(no) <= 75, repr(no))
+    t.check("not runnable without reason omits colon",
+            where("alice", "box2", False) == "alice @ box2 -- not from here")
+    t.check("runnable with empty key omits brackets",
+            where("root", "box1", True, key="") == "root @ box1 -- runs from here")
+    t.check("runnable with custom key, space key, and extra note",
+            where("root", "box1", True, "over ssh", key="o") == "root @ box1 -- [o] runs it from here: over ssh"
+            and where("root", "box1", True, key=" ") == "root @ box1 -- [space] runs it from here")
+    t.check("missing who or host becomes ?",
+            where("", "box1", False, "user unknown") == "? @ box1 -- not from here: user unknown"
+            and where("alice", "  ", False, "host unknown") == "alice @ ? -- not from here: host unknown"
+            and where("", "", False, "place unknown") == "? @ ? -- not from here: place unknown")
+    messy = where("  root\n", "\tbox1  ", False, "line 1\nline 2   " + paint("here", "red"))
+    t.check("newlines, tabs, extra spaces and incoming escapes collapsed to one plain line",
+            messy == "root @ box1 -- not from here: line 1 line 2 here" and "\n" not in messy and "\x1b" not in messy,
+            repr(messy))
+    long_why = "this reason is much longer than seventy five columns when combined with who and host"
+    fitted = where("alice", "box2", False, long_why)
+    t.check("long reason cut to default 75 cells keeping who @ host intact",
+            fitted.startswith("alice @ box2 -- not from here: ") and fitted.endswith("…") and cells(fitted) == 75,
+            repr((cells(fitted), fitted)))
+    tight = where("alice", "box2", False, "box2 takes no ssh", width=10)
+    t.check("very narrow width still fits without raising",
+            cells(tight) <= 10 and tight.endswith("…"), repr((cells(tight), tight)))
+    tty = Terminal("iterm2", "", False, False, True, 2, (200, 200, 200))
+    pipe = Terminal("other", "", False, False, False)
+    styled_yes = where("root", "box1", True, term=tty)
+    styled_no = where("alice", "box2", False, "box2 takes no ssh", term=tty)
+    t.check("on a terminal: who @ host bold, runnable green (ok), not runnable yellow (check)",
+            styled_yes == f"{paint('root @ box1', 'bold')} -- {paint('[r] runs it from here', 'green')}"
+            and styled_no == f"{paint('alice @ box2', 'bold')} -- {paint('not from here: box2 takes no ssh', 'yellow')}"
+            and plain(styled_yes) == yes and plain(styled_no) == no, repr((styled_yes, styled_no)))
+    t.check("in a pipe (at_terminal False): no escape codes",
+            where("root", "box1", True, term=pipe) == yes and "\x1b" not in where("root", "box1", True, term=pipe))
+    green_tty = Terminal("iterm2", "", False, False, True, 2, (0, 200, 0))
+    yellow_tty = Terminal("iterm2", "", False, False, True, 2, (220, 200, 0))
+    g_yes = where("root", "box1", True, term=green_tty)
+    y_no = where("alice", "box2", False, "box2 takes no ssh", term=yellow_tty)
+    t.check("foreground clash falls back to reverse via Terminal.mark()",
+            "\x1b[7m" in g_yes and "\x1b[32m" not in g_yes and "\x1b[7m" in y_no and "\x1b[33m" not in y_no,
+            repr((g_yes, y_no)))
+    styled_cut = where("alice", "box2", False, long_why, term=tty)
+    t.check("cut happens before styling: closing escape intact and width respected",
+            cells(styled_cut) == 75 and plain(styled_cut) == fitted and styled_cut.endswith("\x1b[39m"),
+            repr((cells(styled_cut), styled_cut)))
+    styled_tight = where("alice", "box2", False, "box2 takes no ssh", width=10, term=tty)
+    t.check("very narrow styled line keeps closing escape intact and fits width",
+            cells(styled_tight) <= 10 and plain(styled_tight) == tight and styled_tight.endswith("\x1b[22m"),
+            repr((cells(styled_tight), styled_tight)))
+
+
 def t_cut(t: T) -> None:
     import random   # here, not at the top: an import every start of my_term would pay
 
@@ -4947,7 +5402,9 @@ def t_render_sample(t: T) -> None:
                          text=True, stdin=subprocess.DEVNULL, timeout=30)
     t.check("sample in a pipe: rc 0, no escape codes, a thin-line table and the box", got.returncode == 0
             and "\x1b" not in got.stdout and "┼" in got.stdout and "│" in got.stdout
-            and "| Recommend **yes**" in got.stdout, got.stdout + got.stderr)
+            and "| Recommend **yes**" in got.stdout
+            and "root @ box1 -- [r] runs it from here" in got.stdout
+            and "alice @ box2 -- not from here: box2 takes no ssh" in got.stdout, got.stdout + got.stderr)
 
 
 SCREEN_CODE: Final = re.compile(r"\x1b\[([0-9;?]*)([A-Za-z~])")
@@ -4963,7 +5420,9 @@ class Screen:
 
     def __init__(self, rows: int, columns: int) -> None:
         self.grid: list[list[str]] = [[" "] * columns for _ in range(rows)]
-        self.row, self.col, self.columns = 0, 0, columns
+        self.row: int = 0
+        self.col: int = 0
+        self.columns: int = columns
         self.saved: tuple[list[list[str]], int, int] | None = None
 
     def feed(self, text: str) -> Screen:
@@ -5260,8 +5719,9 @@ def t_edit_paste_path(t: T) -> None:
     screen = Screen(24, 80).feed(seen.split(FRAME_OFF)[0]).lines()
     t.check("the sentence on the screen once, no stray character", screen.count("see this [image 1] ok") == 1
             and sum(r.count("see this") for r in screen) == 1, repr(screen[:6]))
-    t.check("said above it: the image; a path from another machine, with what to do", "[image 1]: shot.png, 2x1 PNG"
-            in seen and "pasted-image-1.png: a path on another machine" in seen, repr(seen[-400:]))
+    t.check("said on the last row: the image; a path from another machine, with what to do",
+            "[image 1]: shot.png, 2x1 PNG" in seen
+            and "pasted-image-1.png: a path on another machine" in screen[-1], repr(screen[-1]))
 
 
 def t_edit_paste_base64(t: T) -> None:
@@ -5323,7 +5783,7 @@ def t_edit_vi(t: T) -> None:
     t.check("ZQ throws it away: None, screen restored", got is None and FRAME_ON in seen and FRAME_OFF in seen,
             repr(got))
     got, seen = edit_on_pty(t, [b"abc", b"\x1b", b":wq", b"\r"])
-    t.check(":wq and Return saves, the command drawn in the band, not in the text",
+    t.check(":wq and Return saves, the command drawn on the last row, not in the text",
             got == Edited("abc", ()) and "\n:wq\x1b[K" in seen and FRAME_OFF in seen, repr(got))
     t.check("both bands fit an 80-column window whole", cells(EDIT_HINT) < 80 and cells(EDIT_VI_HINT) < 80,
             repr(EDIT_VI_HINT))
@@ -5343,9 +5803,102 @@ def t_edit_vi(t: T) -> None:
             and FRAME_OFF in seen and seen.endswith(PASTE_OFF), repr(got))
 
 
+def _edit_frames(seen: str, rows: int = 24, columns: int = 80) -> list[tuple[list[str], int, int]]:
+    """Every redraw of edit() before FRAME_OFF: (screen lines, 1-based cursor row, 1-based cursor col)."""
+    scr = Screen(rows, columns)
+    parts = seen.split(FRAME_OFF)[0].split("\x1b[H")
+    scr.feed(parts[0])
+    out: list[tuple[list[str], int, int]] = []
+    for part in parts[1:]:
+        scr.feed("\x1b[H" + part)
+        out.append((scr.lines(), scr.row + 1, scr.col + 1))
+    return out
+
+
+def t_edit_status_line(t: T) -> None:
+    # 1. short text on 24x80: 'abc', Esc, ':wq', Return -- 'abc' stays on its row, ':wq' stands on row 24
+    got, seen = edit_on_pty(t, [b"abc", b"\x1b", b":wq", b"\r"], rows=24, columns=80,
+                            waits=(0.08, 0.12, 0.12, 0.08))
+    frames = _edit_frames(seen, 24, 80)
+    before = next((f for f in frames if "abc" in f[0] and not f[0][23]), None)
+    during = next((f for f in frames if f[0][23] == ":wq"), None)
+    t.check("24x80 short text: 'abc' stays on row 3, ':wq' stands on row 24 with cursor on row 24",
+            got == Edited("abc", ()) and before is not None and during is not None
+            and before[0][0] == "an answer" and during[0][0] == "an answer"
+            and during[0][1] == EDIT_VI_HINT
+            and before[0].index("abc") == 2 and during[0].index("abc") == 2
+            and before[0][2:23] == during[0][2:23]
+            and during[1:] == (24, 4), repr((before, during)))
+    # 2. text longer than the window (30 lines on 24x80): Esc, ':wq', Return -- no line moves
+    long_text = "\n".join(f"line {i:02d}" for i in range(1, 31))
+    got, seen = edit_on_pty(t, [b"\x1b", b":wq", b"\r"], rows=24, columns=80, text=long_text,
+                            waits=(0.08, 0.12, 0.08))
+    frames = _edit_frames(seen, 24, 80)
+    before = next((f for f in frames if f[0][0] == "an answer" and not f[0][23]), None)
+    during = next((f for f in frames if f[0][23] == ":wq"), None)
+    t.check("24x80 text longer than window: every visible row stays put, ':wq' on row 24",
+            got == Edited(long_text, ()) and before is not None and during is not None
+            and not before[0][23] and before[0][2:23] == [f"line {i:02d}" for i in range(10, 31)]
+            and before[0][0] == during[0][0] and during[0][1] == EDIT_VI_HINT
+            and before[0][2:23] == during[0][2:23]
+            and during[1:] == (24, 4), repr((before, during)))
+    # 3. with INFO on top (short and long INFO on 24x80): 'abc', Esc, ':wq', Return
+    for label, info in (("short INFO", "\n".join(f"info {i}" for i in range(1, 6))),
+                        ("long INFO", "\n".join(f"info {i:02d}" for i in range(1, 31)))):
+        got, seen = edit_on_pty(t, [b"abc", b"\x1b", b":wq", b"\r"], rows=24, columns=80, info=info,
+                                waits=(0.08, 0.12, 0.12, 0.08))
+        frames = _edit_frames(seen, 24, 80)
+        before = next((f for f in frames if "abc" in f[0] and not f[0][23]), None)
+        during = next((f for f in frames if f[0][23] == ":wq"), None)
+        hint_row = before[0].index("an answer") + 1 if before is not None and "an answer" in before[0] else -1
+        t.check(f"24x80 with {label}: 'abc' and INFO stay on their rows, ':wq' on row 24",
+                got == Edited("abc", ()) and before is not None and during is not None and hint_row > 0
+                and before[0][:hint_row] == during[0][:hint_row]
+                and during[0][hint_row] == EDIT_VI_HINT
+                and before[0][hint_row + 1:23] == during[0][hint_row + 1:23]
+                and before[0].index("abc") == during[0].index("abc")
+                and during[1:] == (24, 4), repr((before, during)))
+    # 4. adding an image and an unknown command: messages on row 24, text stays on its row, cursor in text
+    png = os.path.join(t.tmp, "shot.png")
+    with open(png, "wb") as fh:
+        fh.write(fake_png())
+    got, seen = edit_on_pty(t, [b"abc", b"\x1b[200~" + png.encode() + b"\x1b[201~", b"\x1b", b":w", b"\r", b"\x13"],
+                            rows=24, columns=80, waits=(0.08, 0.08, 0.08, 0.15, 0.08, 0.08))
+    frames = _edit_frames(seen, 24, 80)
+    after_abc = next((f for f in frames if f[0][2] == "abc" and not f[0][23]), None)
+    after_img = next((f for f in frames if f[0][23].startswith("[image 1]: shot.png")), None)
+    after_bad = next((f for f in frames if f[0][23].startswith("not an editor command: :w")), None)
+    t.check("adding an image and unknown command put messages on row 24 without moving the text",
+            got == Edited("abc [image 1]", (png,))
+            and after_abc is not None and after_img is not None and after_bad is not None
+            and after_img[0][2] == "abc [image 1]" and after_img[1] == 3
+            and after_bad[0][2] == "abc [image 1]" and after_bad[1] == 3,
+            repr((after_abc, after_img, after_bad)))
+    # 5. long text + adding an image: visible lines stay on their exact rows
+    got, seen = edit_on_pty(t, [b"\x1b[200~" + png.encode() + b"\x1b[201~", b"\x13"],
+                            rows=24, columns=80, text=long_text)
+    frames = _edit_frames(seen, 24, 80)
+    before_img = next((f for f in frames if f[0][2] == "line 10" and not f[0][23]), None)
+    after_img = next((f for f in frames if f[0][23].startswith("[image 1]: shot.png")), None)
+    t.check("long text + adding an image: visible rows stay put, message on row 24",
+            got == Edited(long_text + " [image 1]", (png,))
+            and before_img is not None and after_img is not None
+            and before_img[0][2:22] == after_img[0][2:22]
+            and after_img[0][22] == "line 30 [image 1]", repr((before_img, after_img)))
+    # 6. minimum window height (4 rows): title row 1, keys row 2, text row 3, ':wq' row 4
+    got, seen = edit_on_pty(t, [b"abc", b"\x1b", b":wq", b"\r"], rows=4, columns=30,
+                            waits=(0.08, 0.08, 0.15, 0.08))
+    frames = _edit_frames(seen, 4, 30)
+    during_cmd = next((f for f in frames if f[0][3] == ":wq"), None)
+    t.check("4-row window: title row 1, text row 3, ':wq' on row 4",
+            got == Edited("abc", ()) and during_cmd is not None
+            and during_cmd[0][0] == "an answer" and during_cmd[0][2] == "abc"
+            and during_cmd[1:] == (4, 4), repr(during_cmd))
+
+
 def t_edit_window(t: T) -> None:
     text = "\n".join(f"line {i}" for i in range(1, 11)) + "\n" + "x" * 45
-    got, seen = edit_on_pty(t, [b"\x1b[A" * 3, b"\x1b[B" * 3, b"\x13"], rows=8, columns=20, text=text)
+    got, seen = edit_on_pty(t, [b"\x1b[A" * 3, b"\x1b[B" * 3, b"\x1b[F", b"\x13"], rows=8, columns=20, text=text)
     t.check("the text kept", got == Edited(text, ()), repr(got))
     screen = Screen(8, 20).feed(seen.split(FRAME_OFF)[0]).lines()
     t.check("a long line wrapped at 19 cells, the window scrolled to the cursor, no row wider",
@@ -5546,7 +6099,9 @@ def t_shipped_alone(t: T) -> None:
     shutil.copy(os.path.realpath(__file__), alone)
     for pattern, title, name in (("catalogue: no argument", "catalogue: no argument, README", "README.md"),
                                  ("replay: each", "replay: each recorded session in replay/ gives what it gave",
-                                  REPLAY_DIR)):
+                                  REPLAY_DIR),
+                                 ("shell: my-term.sh", "shell: my-term.sh key, line, secret, w and b, fallback and no terminal",
+                                  "my-term.sh")):
         r = subprocess.run([sys.executable, "-I", "-S", os.path.join(alone, "my_term.py"), "--run-tests", pattern],
                            capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
         t.check(f"my_term.py alone: '{title}' passes, its ok line saying {name} was not seen",
@@ -5710,6 +6265,309 @@ def t_line_common_start(t: T) -> None:
             "os.path." + "commonprefix(" not in source)
 
 
+def secret_on_pty(t: T, feed: Sequence[bytes]) -> tuple[str | BaseException, str]:
+    """secret('Password: ') on a fake terminal, FEED sent 60 ms apart: what
+    it returned (or raised) and everything written to the terminal."""
+    fake, saved = raw_pty()
+    before = termios.tcgetattr(fake.slave)
+    stdin, stdout = fake.streams()
+    got: list[str | BaseException] = []
+
+    def run() -> None:
+        try:
+            got.append(secret("Password: ", stdin, stdout))
+        except (Exception, KeyboardInterrupt) as e:     # noqa: BLE001 -- the test reads what it raised
+            got.append(e)
+        stdout.write("END")
+        stdout.flush()
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    for part in feed:
+        time.sleep(0.06)
+        os.write(fake.master, part)
+    worker.join(5)
+    stuck = worker.is_alive()
+    if stuck:
+        os.write(fake.master, b"\x03")
+        worker.join(5)
+    mode = termios.tcgetattr(fake.slave)
+    termios.tcsetattr(fake.slave, termios.TCSANOW, saved)
+    seen = fake.close().decode("utf-8", "replace")
+    t.check("secret: the terminal's mode put back", mode == before, repr(mode))
+    return (TimeoutError("secret() still waits") if stuck or not got else got[0]), seen
+
+
+def t_secret(t: T) -> None:
+    got, seen = secret_on_pty(t, [b"s3cr3t!\xc3\xa9\r"])
+    t.check("secret: returns the hidden line (UTF-8 too), typed text never on screen",
+            got == "s3cr3t!é" and "Password: " in seen and "s3cr3t" not in seen and "é" not in seen,
+            repr((got, seen)))
+    got, seen = secret_on_pty(t, [b"wrong\x15abx\x7fc\x1b[D\x1b_Gi=0;OK\x1b\\d\r"])
+    t.check("secret: Ctrl-U, Backspace, arrows and terminal replies handled without echo",
+            got == "abcd" and all(w not in seen for w in ("wrong", "abx", "abcd")), repr((got, seen)))
+    got, seen = secret_on_pty(t, [b"hidden\x03"])
+    t.check("secret: Ctrl-C raises KeyboardInterrupt, typed text never shown",
+            isinstance(got, KeyboardInterrupt) and "hidden" not in seen, repr((got, seen)))
+    got, seen = secret_on_pty(t, [b"hidden\x04"])
+    t.check("secret: Ctrl-D raises EOFError, typed text never shown",
+            isinstance(got, EOFError) and "hidden" not in seen, repr((got, seen)))
+    rec = os.path.join(t.tmp, "rec")
+    os.environ[RECORD_ENV] = rec
+    try:
+        RECORD_STARTED.clear()
+        got, _ = secret_on_pty(t, [b"topsecret\r"])
+    finally:
+        os.environ.pop(RECORD_ENV, None)
+        RECORD_STARTED.clear()
+    recorded_bytes = open(rec, "rb").read() if os.path.exists(rec) else b""
+    t.check("secret: MY_TERM_RECORD never records the secret",
+            got == "topsecret" and b"topsecret" not in recorded_bytes and recorded_bytes == b"",
+            repr((got, recorded_bytes)))
+    out = io.StringIO()
+    piped = secret("pw: ", stdin=io.StringIO("p1p3d\n"), stdout=out)
+    t.check("secret: non-terminal reads one line without writing it back",
+            piped == "p1p3d" and out.getvalue() == "pw: \n", repr((piped, out.getvalue())))
+    try:
+        secret("pw: ", stdin=io.StringIO(""), stdout=io.StringIO())
+        t.check("secret: closed non-terminal input raises EOFError", False)
+    except EOFError:
+        pass
+    try:
+        secret("pw\n", stdin=io.StringIO("x\n"), stdout=io.StringIO())
+        t.check("secret: non-printable prompt refused", False)
+    except ValueError:
+        pass
+
+
+def proc_on_pty(argv: Sequence[str], feed: Sequence[tuple[float, bytes]],
+                env: Mapping[str, str] | None = None, cwd: str | None = None) -> tuple[int, str, str, str]:
+    """Run ARGV with a fresh pty as its controlling terminal (/dev/tty) and
+    stdin=/dev/null, stdout/stderr captured; send FEED (delay, bytes) to the
+    pty master and return (rc, stdout, stderr, pty_screen)."""
+    master, slave = os.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+    seen = bytearray()
+    stop = threading.Event()
+
+    def drain() -> None:
+        while not stop.is_set():
+            if not select.select([master], [], [], 0.02)[0]:
+                continue
+            try:
+                chunk = os.read(master, 65536)
+            except OSError:
+                return
+            if not chunk:
+                return
+            seen.extend(chunk)
+
+    reader = threading.Thread(target=drain, daemon=True)
+    reader.start()
+
+    def setup() -> None:
+        os.setsid()
+        fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+
+    proc = subprocess.Popen(list(argv), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            env=dict(env) if env is not None else None, cwd=cwd, preexec_fn=setup,
+                            pass_fds=(slave,))
+    try:
+        for wait, part in feed:
+            if wait:
+                time.sleep(wait)
+            if proc.poll() is not None:
+                break
+            os.write(master, part)
+        try:
+            out, err = proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            out, err = proc.communicate(timeout=5)
+    finally:
+        time.sleep(0.05)
+        stop.set()
+        reader.join(2)
+        os.close(slave)
+        os.close(master)
+    return proc.returncode, out.decode("utf-8", "replace"), err.decode("utf-8", "replace"), seen.decode("utf-8", "replace")
+
+
+def t_cli_prompt(t: T) -> None:
+    me = os.path.realpath(__file__)
+    notes = os.path.join(t.tmp, "notes")
+    rc, out, err, screen = proc_on_pty(
+        [sys.executable, "-I", "-S", me, "key", "--tty", "/dev/tty", "--notes", notes, "--", "y n", "Continue?"],
+        [(0.2, b"w"), (0.25, b"cli note"), (0.15, b"\x13"), (0.25, b"y")],
+    )
+    note_text = open(os.path.join(notes, "note.txt"), encoding="utf-8").read() if os.path.isfile(
+        os.path.join(notes, "note.txt")) else ""
+    t.check("cli key: w writes a note and asks again, y gives y, rc 0",
+            rc == 0 and out == "y\n" and note_text == "cli note\n" and "Continue?" in screen
+            and "[y]es [n]o [w]rite [b]ack:" in screen and "note saved:" in screen,
+            repr((rc, out, err, note_text, screen[-200:])))
+    rc, out, err, _ = proc_on_pty(
+        [sys.executable, "-I", "-S", me, "key", "--tty", "/dev/tty", "--notes", notes, "--", "y n", "Continue?"],
+        [(0.2, b"b"), (0.25, b"send back"), (0.15, b"\x13")],
+    )
+    back_text = open(os.path.join(notes, "back.txt"), encoding="utf-8").read() if os.path.isfile(
+        os.path.join(notes, "back.txt")) else ""
+    t.check("cli key: b writes words and gives b, rc 0",
+            rc == 0 and out == "b\n" and back_text == "send back\n", repr((rc, out, err, back_text)))
+    rc, out, err, _ = proc_on_pty(
+        [sys.executable, "-I", "-S", me, "line", "--tty", "/dev/tty", "--", "Name: ", "old.txt"],
+        [(0.2, b"\x7f\x7f\x7fmd\r")],
+    )
+    t.check("cli line: edits value in place, prints on stdout, rc 0", rc == 0 and out == "old.md\n", repr((rc, out, err)))
+    rc, out, err, _ = proc_on_pty(
+        [sys.executable, "-I", "-S", me, "line", "--tty", "/dev/tty", "--", "Name: ", "old.txt"],
+        [(0.2, b"\x1b")],
+    )
+    t.check("cli line: Esc returns 1, nothing on stdout", rc == 1 and out == "", repr((rc, out, err)))
+    rc, out, err, screen = proc_on_pty(
+        [sys.executable, "-I", "-S", me, "secret", "--tty", "/dev/tty", "--", "Password: "],
+        [(0.2, b"hunter2!\r")],
+    )
+    t.check("cli secret: returns hidden line, typed text not on screen",
+            rc == 0 and out == "hunter2!\n" and "Password: " in screen and "hunter2" not in screen,
+            repr((rc, out, err, screen)))
+    for args in (["key", "y n", "Continue?"], ["line", "Name: "], ["secret", "Password: "]):
+        r = subprocess.run([sys.executable, "-I", "-S", me, *args], input="y\n", capture_output=True, text=True,
+                           start_new_session=True, timeout=15)
+        t.check(f"cli {args[0]}: no terminal -> rc 2, nothing on stdout",
+                r.returncode == 2 and r.stdout == "" and "ERROR 012 [2]:" in r.stderr, repr((r.returncode, r.stdout, r.stderr)))
+
+
+def t_shell_prompts(t: T) -> None:
+    sh_lib = t.beside("my-term.sh")
+    if sh_lib is None:
+        return
+    dash = shutil.which("dash")
+    t.check("dash is installed", dash is not None)
+    if dash is None:
+        return
+    tool_dir = os.path.join(t.tmp, "tool")
+    os.mkdir(tool_dir)
+    os.symlink(sh_lib, os.path.join(tool_dir, "my-term.sh"))
+    tool = os.path.join(tool_dir, "demo.sh")
+    with open(tool, "w", encoding="utf-8") as fh:
+        fh.write(
+            '#!/bin/dash\n'
+            '_d=$(dirname "$0")\n'
+            '. "$_d/my-term.sh"\n'
+            'cmd=$1; shift\n'
+            '"$cmd" "$@"\n'
+        )
+    os.chmod(tool, 0o755)
+    env = {**os.environ, "MY_TERM_PYTHON": sys.executable}
+    notes = os.path.join(t.tmp, "sh-notes")
+    # 1. term_key with y and n: w writes a note and asks again, y gives y, rc 0
+    rc, out, err, screen = proc_on_pty(
+        [dash, tool, "term_key", "--notes", notes, "y n", "Continue?"],
+        [(0.2, b"w"), (0.25, b"a shell note"), (0.15, b"\x13"), (0.25, b"y")],
+        env=env,
+    )
+    note_text = open(os.path.join(notes, "note.txt"), encoding="utf-8").read() if os.path.isfile(
+        os.path.join(notes, "note.txt")) else ""
+    t.check("my-term.sh term_key: w writes a note and asks again, y gives y, rc 0",
+            rc == 0 and out == "y\n" and note_text == "a shell note\n" and "[y]es [n]o [w]rite [b]ack:" in screen,
+            repr((rc, out, err, note_text, screen[-200:])))
+    # 2. term_key: b writes words and gives b; discarded b asks again and n gives n
+    rc, out, err, _ = proc_on_pty(
+        [dash, tool, "term_key", "--notes", notes, "y n", "Continue?"],
+        [(0.2, b"b"), (0.25, b"send it back"), (0.15, b"\x13")],
+        env=env,
+    )
+    back_text = open(os.path.join(notes, "back.txt"), encoding="utf-8").read() if os.path.isfile(
+        os.path.join(notes, "back.txt")) else ""
+    t.check("my-term.sh term_key: b writes words and gives b, rc 0",
+            rc == 0 and out == "b\n" and back_text == "send it back\n", repr((rc, out, err, back_text)))
+    rc, out, err, _ = proc_on_pty(
+        [dash, tool, "term_key", "--notes", notes, "y n", "Continue?"],
+        [(0.2, b"b"), (0.25, b"\x1b"), (0.15, b"ZQ"), (0.25, b"n")],
+        env=env,
+    )
+    t.check("my-term.sh term_key: discarded b asks again, n gives n", rc == 0 and out == "n\n", repr((rc, out, err)))
+    # 3. custom pipe-separated multi-word labels
+    rc, out, err, screen = proc_on_pty(
+        [dash, tool, "term_key", "S=sidecar|M=merge|g=all rest", "Mode:"],
+        [(0.2, b"g")],
+        env=env,
+    )
+    t.check("my-term.sh term_key: pipe-separated multi-word labels",
+            rc == 0 and out == "g\n" and "[S] sidecar" in screen and "[g] all rest" in screen,
+            repr((rc, out, err, screen)))
+    # 4. term_line
+    rc, out, err, _ = proc_on_pty(
+        [dash, tool, "term_line", "Name: ", "old.txt"],
+        [(0.2, b"\x7f\x7f\x7fmd\r")],
+        env=env,
+    )
+    t.check("my-term.sh term_line: edits value in place, prints on stdout", rc == 0 and out == "old.md\n",
+            repr((rc, out, err)))
+    # 5. term_secret: typed text not on screen
+    rc, out, err, screen = proc_on_pty(
+        [dash, tool, "term_secret", "Password: "],
+        [(0.2, b"s3cr3t-sh!\r")],
+        env=env,
+    )
+    t.check("my-term.sh term_secret: returns hidden line, typed text not on screen",
+            rc == 0 and out == "s3cr3t-sh!\n" and "Password: " in screen and "s3cr3t" not in screen,
+            repr((rc, out, err, screen)))
+    # 6. No terminal: rc not 0, nothing read from piped stdin
+    check_unread = (
+        f'. "{os.path.join(tool_dir, "my-term.sh")}"\n'
+        'out=$(term_key "y n" "Q?"); rc1=$?\n'
+        'out2=$(term_line "L: "); rc2=$?\n'
+        'out3=$(term_secret "S: "); rc3=$?\n'
+        'IFS= read -r left\n'
+        'printf "%s|%s|%s|%s|%s|%s|%s\\n" "$rc1" "$rc2" "$rc3" "$out" "$out2" "$out3" "$left"\n'
+    )
+    r = subprocess.run([dash, "-c", check_unread], input="untouched\n", capture_output=True, text=True,
+                       start_new_session=True, env=env, timeout=15)
+    t.check("my-term.sh no terminal: rc not 0, stdout empty, piped stdin untouched",
+            r.stdout == "2|2|2||||untouched\n", repr((r.returncode, r.stdout, r.stderr)))
+    # 7. Plain-read fallback (no python3): term_key (w + ask again + y, b), term_line, term_secret (hidden), no tty
+    fb_env = {**os.environ, "MY_TERM_PYTHON": ""}
+    fb_notes = os.path.join(t.tmp, "fb-notes")
+    rc, out, err, screen = proc_on_pty(
+        [dash, tool, "term_key", "--notes", fb_notes, "y n", "Continue?"],
+        [(0.15, b"x\n"), (0.15, b"w\n"), (0.15, b"fb note\n"), (0.15, b"y\n")],
+        env=fb_env,
+    )
+    fb_note_text = open(os.path.join(fb_notes, "note.txt"), encoding="utf-8").read() if os.path.isfile(
+        os.path.join(fb_notes, "note.txt")) else ""
+    t.check("my-term.sh fallback term_key: refuses x, w writes note and asks again, y gives y",
+            rc == 0 and out == "y\n" and fb_note_text == "fb note\n" and "'x' is no key here" in screen,
+            repr((rc, out, err, fb_note_text, screen)))
+    rc, out, err, _ = proc_on_pty(
+        [dash, tool, "term_key", "--notes", fb_notes, "y n", "Continue?"],
+        [(0.15, b"b\n"), (0.15, b"fb back\n")],
+        env=fb_env,
+    )
+    fb_back_text = open(os.path.join(fb_notes, "back.txt"), encoding="utf-8").read() if os.path.isfile(
+        os.path.join(fb_notes, "back.txt")) else ""
+    t.check("my-term.sh fallback term_key: b writes back note and gives b",
+            rc == 0 and out == "b\n" and fb_back_text == "fb back\n", repr((rc, out, err, fb_back_text)))
+    rc, out, err, _ = proc_on_pty(
+        [dash, tool, "term_line", "Name: ", "def.txt"],
+        [(0.15, b"\n")],
+        env=fb_env,
+    )
+    t.check("my-term.sh fallback term_line: empty keeps default", rc == 0 and out == "def.txt\n", repr((rc, out, err)))
+    rc, out, err, screen = proc_on_pty(
+        [dash, tool, "term_secret", "Password: "],
+        [(0.15, b"fb-h1dd3n!\n")],
+        env=fb_env,
+    )
+    t.check("my-term.sh fallback term_secret: returns hidden line, typed text not on screen",
+            rc == 0 and out == "fb-h1dd3n!\n" and "Password: " in screen and "fb-h1dd3n" not in screen,
+            repr((rc, out, err, screen)))
+    r = subprocess.run([dash, "-c", check_unread], input="still-here\n", capture_output=True, text=True,
+                       start_new_session=True, env=fb_env, timeout=15)
+    t.check("my-term.sh fallback no terminal: rc not 0, piped stdin untouched",
+            r.stdout == "2|2|2||||still-here\n", repr((r.returncode, r.stdout, r.stderr)))
+
+
 def t_guard(t: T) -> None:
     defined = {n for n in globals() if n.startswith("t_")}
     listed = {f.__name__ for _, f in TESTS}
@@ -5787,10 +6645,12 @@ TESTS: Final[Sequence[tuple[str, Callable[[T], None]]]] = (
     ("cli: --version, errors, show", t_cli),
     ("cli: an unexpected failure, its trace in a file", t_cli_unexpected),
     ("cli: --run-tests --list and --titles, as the commit gate asks them", t_cli_run_list),
+    ("cli: key, line and secret on a pty and without a terminal", t_cli_prompt),
     ("cli: import my_term loads only what every start needs", t_import_light),
     ("catalogue: no argument, README", t_catalogue),
     ("render: cells, paint, plain", t_render_cells),
     ("tag: filled, measured, wrapped, readable", t_tag),
+    ("where: who @ host and whether it runs from here, width and terminal marks", t_where),
     ("cut: in one pass, the loop's result -- 32 cuts of a 1000-char line in 120 cells under 0.25 s", t_cut),
     ("render: wrapping, lists, boxes, in a pipe", t_render_wrap),
     ("wrap: literal text, never Markdown, every row fits", t_wrap),
@@ -5811,6 +6671,7 @@ TESTS: Final[Sequence[tuple[str, Callable[[T], None]]]] = (
     ("edit: an image's base64 cut off", t_edit_paste_cut),
     ("edit: image marks, a path's line, numbering", t_edit_marks),
     ("edit: vi keys, ZQ, :wq :x :q!, Ctrl-C", t_edit_vi),
+    ("edit: vi's command line and messages stand on the last row without moving the text", t_edit_status_line),
     ("edit: a small window wraps and scrolls", t_edit_window),
     ("edit: full-screen info= rendered as Markdown, scrolled on its own, 200 lines leave 5 to write", t_edit_info),
     ("edit: in an external editor", t_edit_external),
@@ -5824,6 +6685,8 @@ TESTS: Final[Sequence[tuple[str, Callable[[T], None]]]] = (
     ("line: input that is no terminal, refused arguments", t_line_pipe),
     ("line: _spans with an indent", t_line_spans),
     ("line: common_start", t_line_common_start),
+    ("secret: hidden line on a terminal, never shown or recorded, pipe", t_secret),
+    ("shell: my-term.sh key, line, secret, w and b, fallback and no terminal", t_shell_prompts),
     ("the suite: every test function is in the run list", t_guard),   # 'the suite:' -- run in every gated run
     ("the suite: every read of a test has a deadline", t_guard_reads),
 )

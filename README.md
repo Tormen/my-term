@@ -1,11 +1,12 @@
 # my-term
 
-One Python module, `my_term.py`, for **terminal detection**, **images pasted or shown**, **interactive key
-prompts**, **a one-line editor**, **the window's width**, **a busy line**, **rich text**, **a full-screen viewer**
-and **a free-text editor** -- for iTerm2 on macOS and Secure ShellFish on iOS and
-iPadOS, directly or inside tmux, over ssh or not. Every `my-*` tool views and edits text through `view()` and
-`edit()`, both drawing Markdown with `render()` so every view and editor shares one look and feel. A tool asks
-this module by capability and never looks at a terminal itself, so a new terminal changes this file alone.
+One Python module, `my_term.py` (with a companion POSIX dash library, `my-term.sh`), for **terminal detection**,
+**images pasted or shown**, **interactive key prompts**, **a one-line editor**, **a hidden line**, **the window's
+width**, **a busy line**, **rich text**, **a full-screen viewer** and **a free-text editor** -- for iTerm2 on macOS
+and Secure ShellFish on iOS and iPadOS, directly or inside tmux, over ssh or not. Every `my-*` tool views and edits
+text through `view()` and `edit()`, both drawing Markdown with `render()` so every view and editor shares one look
+and feel. A tool asks this module by capability and never looks at a terminal itself, so a new terminal changes this
+file alone.
 
 Standard library only, Python 3.9 or newer, macOS or Linux (it uses `termios`).
 
@@ -23,6 +24,7 @@ my_term: what a tool can call (demo: python3 my_term.py <demo>)
   drop_pending(fd)            typed-ahead keys and late replies dropped before a question
   settle(fd)                  a late answer read before another program gets the terminal
   line(prompt, value)         one line edited in place: Tab completes from choices, ⎋
+  secret(prompt)              one hidden line: typed text never shown
   widen(term, cols)           the window made at least COLS wide                                widen 120
   Busy(text)                  a scanner beside slow work, then its result and time              busy 3
   Frame()                     a full-screen view: alternate screen, clear(), left on exit
@@ -31,6 +33,7 @@ my_term: what a tool can call (demo: python3 my_term.py <demo>)
   paint(text, how)            red, yellow, green, dim, bold or italic                           sample
   tag(text, how)              a light-purple or dark-purple fill, its text readable on it       sample
   Terminal.mark(text, level)  a level of PRIORITY or TRAFFIC_LIGHT, never in the text's colour  sample
+  where(who, host, runnable)  who @ host and whether it runs from here, in one line             sample
   plain(text)                 the text without escape codes
   cells(text)                 the cells it takes: wide characters, emoji, codes
   image_from(text, dir)       a pasted image (a path, base64) as a file, else None
@@ -69,12 +72,15 @@ name, how = my_term.line("file name: ", "scan.pdf", folders)   # Tab completes f
 if how == "enter":               # "esc": backed out; "eof": Ctrl-D, the value given back
     rename(path, name)
 
+password = my_term.secret("Password: ")   # typed text is never shown or recorded
+
 if not my_term.widen(term, 100):
     sys.exit("needs a window 100 columns wide")   # the caller's own words
 
 out = my_term.render(question, min(columns, 100), sys.stdout.isatty())
 print("\n".join(out.lines))      # bold, italic, tables, fenced blocks; the same layout in a pipe
 print(my_term.paint("q3", "red") + " " + my_term.paint("q4", "yellow"))
+print(my_term.where("root", "box1", True, term=term))  # root @ box1 -- [r] runs it from here
 
 print("\n" * 9)                # the text first, 10 rows kept free for the image
 if not my_term.show(term, png, cols=40, rows=10, up=10, col=1):
@@ -182,6 +188,11 @@ if got is not None:              # None: thrown away (ZQ or :q!, or the editor e
   there: the caller's own drawing meanwhile. What was typed ahead is the line's first keys (TCSANOW, never
   TCSAFLUSH); the terminal mode is restored on every return. Input that is no terminal: its next line is the
   answer, an empty one VALUE, one starting with ESC `esc`, the input's end `eof`.
+- **`secret(prompt, stdin=None, stdout=None)` -> `str`**: PROMPT, a hidden line read without echo. On a terminal,
+  typed characters are never shown and never written to `MY_TERM_RECORD`; Backspace deletes the last character,
+  Ctrl-U clears the line, Enter finishes, Ctrl-C raises `KeyboardInterrupt`, Ctrl-D or closed input raises
+  `EOFError`, and the terminal mode is restored on every return. Input that is no terminal reads one line from
+  `stdin` without writing it back, raising `EOFError` at the end of the input.
 - **`widen(term, cols)` -> `bool`**: the window made at least `cols` columns wide when it is narrower, and left so;
   `True` when it now is. It asks with xterm's window operation `CSI 8 ; ; <cols> t` (rows kept), inside tmux
   through passthrough, the window widened by what the pane lacks, and watches the size for up to 1 s. A terminal
@@ -266,16 +277,18 @@ if got is not None:              # None: thrown away (ZQ or :q!, or the editor e
   - My own editor (`editor=""`): full screen in `Frame()` (the screen before it is back when it ends). `info`
     (when given) stands on top, drawn by `render()` at the window's width and scrolled on its own (`Ctrl+U`/`D`
     half-page, `Ctrl+B`/`F` or `Shift`/`Alt`/`Ctrl`+`PgUp`/`PgDn` page, `Shift`/`Alt`/`Ctrl`+`↑`/`↓` line) when
-    longer than its part, never part of the text; below a divider stand `what` and the keys, and below that the
-    text to write (at least 5 lines kept for writing even on a long `info`) -- a line wider than the window wraps,
-    a text taller than it scrolls. Arrows, Home, End, PgUp, PgDn, Backspace and Delete, across lines too; Enter
-    breaks a line, Tab types four spaces. **Ctrl+S saves**, **Ctrl+C** raises `KeyboardInterrupt` as `Prompt` does.
-    **Esc** gives a few vi keys: `h j k l 0 $ x dd`, `i a A I o O` back to writing, `ZZ`, `:wq` or `:x` saves, `ZQ`
-    or `:q!` throws the text away (a `:` command is typed in the band; Esc leaves it).
+    longer than its part, never part of the text; below a divider stand `what` and the keys, below that the
+    text to write (at least 5 lines kept for writing even on a long `info`), and the window's last row is kept
+    free for vi's `:` command line and messages (as in vim, so typing `:wq` or adding an image moves no line of
+    the text) -- a line wider than the window wraps, a text taller than it scrolls. Arrows, Home, End, PgUp,
+    PgDn, Backspace and Delete, across lines too; Enter breaks a line, Tab types four spaces. **Ctrl+S saves**,
+    **Ctrl+C** raises `KeyboardInterrupt` as `Prompt` does. **Esc** gives a few vi keys: `h j k l 0 $ x dd`,
+    `i a A I o O` back to writing, `ZZ`, `:wq` or `:x` saves, `ZQ` or `:q!` throws the text away (a `:` command
+    is typed on the last row; Esc leaves it).
   - **Cmd+V of an image**: a paste is taken whole when it ends, nothing drawn while it comes in (base64 runs to
     100s of KB). Wholly an image -- its path first (iTerm2's "Save to Temp File and Paste Path", ShellFish's
     uploaded file), else its base64 (`image_from`, written into `keep_dir`) -- it is `[image N]` at the cursor,
-    said in the band (`[image 1]: pasted-1.png, 812x430 PNG, 140 KB, pasted as base64`); a path on another
+    said on the last row (`[image 1]: pasted-1.png, 812x430 PNG, 140 KB, pasted as base64`); a path on another
     machine, or base64 cut off, is said there with what to do instead, and nothing is added; any other paste is
     text, its line breaks kept. A line that is wholly an image's path when Enter ends it (a file dragged in) becomes
     `[image N]` too; Backspace right after a `[image N]` takes it out whole. While it runs the terminal is told
@@ -311,6 +324,14 @@ if got is not None:              # None: thrown away (ZQ or :q!, or the editor e
   like normal text, and a scale's levels never look alike. Not known (inside tmux, which would answer for itself,
   or nothing answered): the colours stand. Not a terminal (piped, captured): the text unmarked. Leading spaces
   stay plain, and the mark holds across the text's own codes (a bold word inside).
+  **`where(who, host, runnable, why="", *, key="r", width=75, term=None)` -> `str`**: one line naming
+  `WHO @ HOST` and whether the caller can run it from here, cut to at most `width` cells (default 75). With
+  `runnable=True`: `root @ box1 -- [r] runs it from here` (`key=""` omits `[r]`; `why`, if given, follows `: `);
+  with `runnable=False`: `alice @ box2 -- not from here: box2 takes no ssh` (`why=""` omits `: ...`). Empty
+  `who` or `host` is drawn as `?`; newlines and extra spaces are collapsed to one line. With `term` on a
+  terminal, `WHO @ HOST` is bold and the status is marked `ok` or `check` through `Terminal.mark()` (cut before
+  marking, so closing codes stay intact); without `term` or in a pipe, plain text. The caller decides what is
+  reachable; `where()` only draws it.
   **`plain(text)`**: TEXT without escape codes. **`cells(text)`**: the cells it takes -- a wide character two,
   an escape code none, a character followed by U+FE0F (`⚠️`) as many as `detect()` measured -- two until it has
   (iTerm2 draws two, ShellFish 2026.36 fewer): a tool that draws `⚠️` in a table calls `detect()` first.
@@ -328,12 +349,46 @@ double-height (DEC `ESC #3`/`#4`), is seen in ShellFish 2026.36, not yet in iTer
 
 One protocol, kitty's: both terminals draw it, and only it passes tmux. iTerm2's own (OSC 1337) is not used.
 
+## From a dash script (`my-term.sh`)
+
+Put `my-term.sh` beside your dash tool (a link or copy, just as Python tools link `my_term.py`) and source it:
+
+```sh
+. "$MY_DIR/my-term.sh"
+
+key=$(term_key "y n" "Apply these changes?") || exit $?
+name=$(term_line "New name: " "$old") || exit $?
+password=$(term_secret "Password: ") || exit $?
+```
+
+- **`term_key [--notes <DIR>] [--editor <CMD>] [--] <keys> [<question>]`**: reads one key at the terminal and
+  prints it on stdout. `<keys>` lists space-separated keys (or `|`-separated when a label holds spaces): house
+  keys keep their shared labels (`y`, `n`, `o`, `w`, `b`, `?`, `s`, `@`, `u`, `e`, `v`, `c`, `q`, `Q`, `A`), and
+  other keys take `<key>=<label>` (`"S=sidecar|M=merge|g=all rest"`). Named keys: `return`, `esc`, `space`. `w`
+  and `b` are always offered: `w` opens the editor for a note, saves it (`note.txt`) and asks the key again; `b`
+  opens the editor, saves the words (`back.txt`) and prints `b` (discarding the editor asks again).
+- **`term_line [--] <question> [<value>]`**: edits one line in place at the terminal (starting from `<value>`) and
+  prints it on stdout.
+- **`term_secret [--] <question>`**: reads one hidden line at the terminal (never shown on screen) and prints it on
+  stdout.
+
+All three read and draw on `/dev/tty` (or `MY_TERM_TTY`, or stdin/stderr when both are terminals) so they work
+inside `$(...)` and pipelines. Without a terminal they exit `2`, print nothing on stdout, and read nothing. Other
+exit codes: `0` answer on stdout, `1` cancelled or EOF (Esc / Ctrl-D), `64` usage error, `130` Ctrl-C.
+
+When `python3` and `my_term.py` are found (beside the script, beside the resolved `my-term.sh`, in `../lib/`, on
+`PATH`, or via `MY_TERM_PY`), every call delegates to `my_term.py`. Without them (for example a published clone
+without `python3`), `my-term.sh` falls back to plain POSIX reads (with `stty -echo` for `term_secret`, and `w`/`b`
+notes) so callers need no fallback code of their own. Optional environment variables: `MY_TERM_PY`, `MY_TERM_PYTHON`,
+`MY_TERM_NOTES`, `MY_TERM_EDITOR`, `MY_TERM_TTY`.
+
 ## From a shell
 
 ```
 usage: my_term.py [-h] [--version] [--run-tests [<filter> | --list | --titles <FILE>]]
                   [kind | show <PNG> | widen <COLUMNS> | busy <SECONDS> | sample |
-                  view [<FILE>] | edit [<EDITOR>] | record <FIXTURE>]
+                  view [<FILE>] | edit [<EDITOR>] | record <FIXTURE> |
+                  key <KEYS> [<QUESTION>] | line <PROMPT> [<VALUE>] | secret <PROMPT>]
 ```
 
 - `python3 my_term.py` -- what a tool can call, the list above.
@@ -355,6 +410,13 @@ usage: my_term.py [-h] [--version] [--run-tests [<filter> | --list | --titles <F
   its base64 the base64 of a fake PNG of the same size -- no screenshot of yours is in it. What edit gave back is
   printed and kept in the fixture as what the replay must give. `MY_TERM_RECORD=<file>` records the input of any
   tool's `Prompt` and `edit()` the same way, unprocessed.
+- `python3 my_term.py key [--tty <PATH>] [--notes <DIR>] [--editor <CMD>] <KEYS> [<QUESTION>]` -- one key at the
+  terminal (`w` writes a note and asks again, `b` writes words and prints `b`), printed on stdout; rc `2` with no
+  terminal.
+- `python3 my_term.py line [--tty <PATH>] <PROMPT> [<VALUE>]` -- one line edited in place at the terminal, printed
+  on stdout; rc `1` on Esc or Ctrl-D, rc `2` with no terminal.
+- `python3 my_term.py secret [--tty <PATH>] <PROMPT>` -- one hidden line at the terminal (never shown), printed on
+  stdout; rc `1` on Ctrl-D, rc `2` with no terminal.
 - `python3 my_term.py --run-tests [<filter>]` -- its tests, TAP (`1..N`, then `ok K - title` per test), those whose
   title holds the filter. A terminal is faked on a pty, tmux by a stand-in: no real terminal is needed. A copy
   shipped without `README.md` or `replay/` beside it still passes: those tests' lines end `# not seen: <file>`. Each
