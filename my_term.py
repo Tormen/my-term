@@ -41,7 +41,8 @@ import time
 import unicodedata
 import urllib.parse
 from dataclasses import dataclass
-from typing import Any, Callable, Final, Generator, Iterator, Literal, Mapping, Protocol, Sequence, TextIO, Union
+from typing import Any, Callable, Final, Generator, Iterator, Literal, Mapping, Protocol, Sequence, TextIO, Union, \
+    cast, overload
 
 VERSION: Final = "1.13"
 NAME: Final = "my_term"
@@ -1098,7 +1099,21 @@ class _Line(_Keys):
         self.out.flush()
 
 
-def secret(prompt: str, stdin: TextIO | None = None, stdout: Writes | None = None) -> str:
+SECRET_WRITE: Final = "\x17"            # Ctrl+W: secret()'s write key -- w itself may be in a secret, or all of it
+SECRET_KEYS: Final = f"[Ctrl+W] write [{KEY_ESC}] back"
+
+
+@overload
+def secret(prompt: str, stdin: TextIO | None = None, stdout: Writes | None = None, *, write: None = None) -> str: ...
+
+
+@overload
+def secret(prompt: str, stdin: TextIO | None = None, stdout: TextIO | None = None, *,
+           write: Write | None) -> str | Edited | None: ...
+
+
+def secret(prompt: str, stdin: TextIO | None = None, stdout: Writes | None = None, *,
+           write: Write | None = None) -> str | Edited | None:
     """PROMPT, a hidden line read without echo: the line typed, never shown.
 
     On a terminal each printable character is added to the line without
@@ -1108,13 +1123,20 @@ def secret(prompt: str, stdin: TextIO | None = None, stdout: Writes | None = Non
     and non-printable keys are ignored; the typed text is never written to
     MY_TERM_RECORD. The terminal mode is restored on every return or
     exception. Input that is no terminal reads one line from STDIN, raising
-    EOFError at the end of the input."""
+    EOFError at the end of the input.
+
+    WRITE offers two more ways out, named at the end of PROMPT: Ctrl+W opens
+    edit() with it and gives the words, an Edited; Esc goes back and gives
+    None. What was typed of the secret before either is dropped. A note
+    thrown away or empty asks for the secret again; whether to ask again
+    after words is the caller's. Input that is no terminal has no such keys:
+    its line is the secret, whatever it holds."""
     if not prompt.isprintable():
         raise ValueError("prompt must be printable")
     source = sys.stdin if stdin is None else stdin
     out = sys.stdout if stdout is None else stdout
     if source.isatty():
-        return _Secret(prompt, source, out).run()
+        return _Secret(prompt, source, out, write).run()
     out.write(prompt + "\n")
     out.flush()
     got = source.readline()
@@ -1126,9 +1148,10 @@ def secret(prompt: str, stdin: TextIO | None = None, stdout: Writes | None = Non
 class _Secret(_Keys):
     """secret() on a terminal: reads a line with echo off and never records it."""
 
-    def __init__(self, prompt: str, stdin: TextIO, out: Writes) -> None:
+    def __init__(self, prompt: str, stdin: TextIO, out: Writes, write: Write | None) -> None:
         super().__init__(stdin)
-        self.prompt, self.out = prompt, out
+        self.prompt = prompt if write is None else f"{prompt.rstrip(': ')} {SECRET_KEYS}: ".lstrip()
+        self.out, self.write = out, write
         self.fd = stdin.fileno()
 
     def _byte(self, wait: float | None, wake: int | None = None) -> bytes | None:
@@ -1145,8 +1168,14 @@ class _Secret(_Keys):
             return WOKE
         return os.read(fd, 1)
 
-    def run(self) -> str:
-        saved, _ = key_mode(self.fd)
+    def _words(self, w: Write) -> Edited | None:
+        """The words written in the editor W opens, None when there are none."""
+        got = edit(w.what, w.keep_dir, w.text, w.images, info=w.info, editor=w.editor, stdin=self._in(),
+                   stdout=cast(TextIO, self.out))       # secret() takes WRITE only with a TextIO
+        return got if got is not None and (got.text or got.images) else None
+
+    def run(self) -> str | Edited | None:
+        saved, raw = key_mode(self.fd)
         chars: list[str] = []
         try:
             self.out.write(self.prompt)
@@ -1157,8 +1186,21 @@ class _Secret(_Keys):
                     continue
                 key, said = got
                 if key == KEY_RETURN:
-                    break
-                if key in ("\x7f", "\x08"):
+                    return "".join(chars)
+                if self.write is not None and key == KEY_ESC:
+                    return None
+                if self.write is not None and key == SECRET_WRITE:
+                    chars.clear()
+                    termios.tcsetattr(self.fd, termios.TCSADRAIN, saved)    # the editor gets the caller's mode
+                    try:
+                        words = self._words(self.write)
+                    finally:
+                        termios.tcsetattr(self.fd, termios.TCSANOW, raw)
+                    if words is not None:
+                        return words
+                    self.out.write("\n" + self.prompt)
+                    self.out.flush()
+                elif key in ("\x7f", "\x08"):
                     if chars:
                         chars.pop()
                 elif key == "\x15":
@@ -1170,7 +1212,6 @@ class _Secret(_Keys):
             self.out.flush()
             with contextlib.suppress(termios.error):
                 termios.tcsetattr(self.fd, termios.TCSADRAIN, saved)
-        return "".join(chars)
 
 
 # -------------------------------------------------------------------------
@@ -1630,7 +1671,7 @@ class Edited:
 
 @dataclass(frozen=True)
 class Write:
-    """What a Prompt's w opens: edit() with WHAT, KEEP_DIR, INFO, EDITOR,
+    """What a Prompt's w and secret()'s Ctrl+W open: edit() with WHAT, KEEP_DIR, INFO, EDITOR,
     TEXT and IMAGES, as edit() takes them -- TEXT and IMAGES the words given
     before, there to change (Prompt's WRITTEN, for a w pressed again)."""
     what: str
@@ -1642,7 +1683,8 @@ class Write:
 
 
 def edit(what: str, keep_dir: str, text: str = "", images: Sequence[str] = (), info: str = "", editor: str = "",
-         stdin: TextIO | None = None, stdout: TextIO | None = None) -> Edited | None:
+         stdin: TextIO | None = None, stdout: TextIO | None = None, *,
+         highlight: Sequence[Highlight] = ()) -> Edited | None:
     """Free text written at the terminal -- an answer, a note -- with images
     pasted into it: the text and its images, or None when it was thrown away.
 
@@ -1658,6 +1700,10 @@ def edit(what: str, keep_dir: str, text: str = "", images: Sequence[str] = (), i
     for writing even on a long INFO), and the window's last row kept free for
     vi's `:` command line and messages (so nothing moves when it fills) -- a
     line wider than the window wraps, a text taller than it scrolls.
+    HIGHLIGHT, a sequence of (pattern, style) pairs (regex string or compiled
+    Pattern, and a style name in SGR/TAGS or SGR numbers): colours every
+    non-empty match on screen as the text is edited, across wrapped rows too,
+    earlier rules winning overlaps; never part of the text returned.
     Arrows, Home, End, PgUp, PgDn, Backspace and Delete, across lines too;
     Esc gives a few vi keys (EDIT_VI_HINT). Ctrl+S saves (vi: ZZ, :wq, :x),
     vi's ZQ or :q! throws the text away (None), Ctrl+C raises KeyboardInterrupt as Prompt
@@ -1687,13 +1733,15 @@ def edit(what: str, keep_dir: str, text: str = "", images: Sequence[str] = (), i
     at its start and end are dropped. STDIN and STDOUT: sys.stdin and
     sys.stdout unless given; the terminal's mode and paste mode are put
     back however this ends."""
+    rules = _compile_highlights(highlight)
     src = sys.stdin if stdin is None else stdin
     if editor:
         return _edit_external(editor, what, keep_dir, text, images, info)
     if not src.isatty():
         kept = list(images)
         return _finished(_image_lines(src.read().replace("\r\n", "\n"), kept, keep_dir), kept)
-    return _Editor(what, keep_dir, text, images, info, src, sys.stdout if stdout is None else stdout).run()
+    return _Editor(what, keep_dir, text, images, info, src, sys.stdout if stdout is None else stdout,
+                   highlights=rules).run()
 
 
 def _finished(text: str, images: Sequence[str]) -> Edited:
@@ -1793,12 +1841,13 @@ class _Editor:
     last row kept free for vi's command line and messages."""
 
     def __init__(self, what: str, keep_dir: str, text: str, images: Sequence[str], info: str, stdin: TextIO,
-                 stdout: TextIO) -> None:
+                 stdout: TextIO, highlights: Sequence[_CompiledHighlight] = ()) -> None:
         self.what, self.keep_dir, self.info, self.out = what, keep_dir, info, stdout
         self.fd = stdin.fileno()
         self.lines = text.split("\n")
         self.row, self.col = len(self.lines) - 1, len(self.lines[-1])
         self.images = list(images)
+        self.highlights = tuple(highlights)
         self.vi = False
         self.said = ""              # the last row's message: the image added last, a path from elsewhere
         self.first = ""             # vi: the first key of two (d, Z)
@@ -1944,7 +1993,12 @@ class _Editor:
                     cur, col = len(shown), cells(line[start:self.col])
                 shown.append((i, start, stop))
         self.top = min(max(self.top, cur - text_room + 1), cur, max(0, len(shown) - text_room))
-        text_rows = [self.lines[i][a:b] for i, a, b in shown[self.top:self.top + text_room]]
+        visible = shown[self.top:self.top + text_room]
+        if self.highlights:
+            styled = {i: _line_styles(self.lines[i], self.highlights) for i, _, _ in visible}
+            text_rows = [_paint_slice(self.lines[i], styled[i], a, b) for i, a, b in visible]
+        else:
+            text_rows = [self.lines[i][a:b] for i, a, b in visible]
         text_rows.extend("" for _ in range(text_room - len(text_rows)))
         out = [*top_rows, *band, *text_rows, bottom]
         if self.command is not None:
@@ -2577,14 +2631,103 @@ def render(text: str, width: int, style: bool = True) -> Rendered:
     return Rendered(tuple(lines), tuple(blocks))
 
 
-def _screen_lines(text: str, width: int, markdown: bool = True, style: bool = True) -> tuple[str, ...]:
+Highlight = tuple[Union[str, re.Pattern[str]], str]     # (regex or compiled pattern, style name or SGR numbers)
+_CompiledHighlight = tuple[re.Pattern[str], str, str]   # (pattern, open escape, close escape)
+
+
+def _style_codes(style: str) -> tuple[str, str]:
+    """Open and close SGR escapes for STYLE: a name in SGR, a Tag, or SGR
+    numbers ('36', '1;32'). Raises ValueError for anything else."""
+    if style in SGR:
+        on, off = SGR[style]
+        return f"\x1b[{on}m", f"\x1b[{off}m"
+    if style in TAG_COLOURS:
+        fg, bg = TAG_COLOURS[style]
+        return f"\x1b[38;5;{fg};48;5;{bg}m", "\x1b[39;49m"
+    if style and re.fullmatch(r"[0-9]+(?:;[0-9]+)*", style) is not None:
+        return f"\x1b[{style}m", "\x1b[0m"
+    raise ValueError(f"unknown highlight style: {style!r}")
+
+
+def _compile_highlights(rules: Sequence[Highlight]) -> tuple[_CompiledHighlight, ...]:
+    """Validate and compile caller (pattern, style) highlight rules."""
+    compiled: list[_CompiledHighlight] = []
+    for pattern, style in rules:
+        if isinstance(pattern, str):
+            try:
+                regex = re.compile(pattern)
+            except re.error as e:
+                raise ValueError(f"invalid highlight pattern {pattern!r}: {e}") from e
+        else:
+            regex = pattern
+        on, off = _style_codes(style)
+        compiled.append((regex, on, off))
+    return tuple(compiled)
+
+
+def _line_styles(text: str, rules: Sequence[_CompiledHighlight]) -> list[tuple[str, str] | None]:
+    """Per-character (open, close) style for TEXT from RULES: earlier rules
+    win overlaps; empty matches are skipped."""
+    marks: list[tuple[str, str] | None] = [None] * len(text)
+    for regex, on, off in rules:
+        for m in regex.finditer(text):
+            if m.end() <= m.start():
+                continue
+            pair = (on, off)
+            for k in range(m.start(), m.end()):
+                if marks[k] is None:
+                    marks[k] = pair
+    return marks
+
+
+def _paint_slice(text: str, marks: Sequence[tuple[str, str] | None], start: int, stop: int) -> str:
+    """TEXT[START:STOP] wrapped with the open/close SGR codes in MARKS[START:STOP],
+    every styled run opened at its start and closed at its end (and at STOP)."""
+    if start >= stop:
+        return ""
+    out: list[str] = []
+    cur: tuple[str, str] | None = None
+    for k in range(start, stop):
+        want = marks[k]
+        if want != cur:
+            if cur is not None:
+                out.append(cur[1])
+            if want is not None:
+                out.append(want[0])
+            cur = want
+        out.append(text[k])
+    if cur is not None:
+        out.append(cur[1])
+    return "".join(out)
+
+
+def _highlight_text(text: str, rules: Sequence[_CompiledHighlight]) -> str:
+    """Apply compiled RULES to each logical line of TEXT."""
+    if not rules:
+        return text
+    lines: list[str] = []
+    for ln in text.split("\n"):
+        marks = _line_styles(ln, rules)
+        lines.append(_paint_slice(ln, marks, 0, len(ln)) if any(marks) else ln)
+    return "\n".join(lines)
+
+
+def _screen_lines(text: str, width: int, markdown: bool = True, style: bool = True,
+                  highlights: Sequence[_CompiledHighlight] = ()) -> tuple[str, ...]:
     """TEXT rendered for a screen WIDTH cells wide (render when MARKDOWN,
     else wrap), every row at most WIDTH cells so no unsplit token wraps a
-    physical row."""
-    raw = render(text, width, style=style).lines if markdown else wrap(text, width)
+    physical row. When STYLE and HIGHLIGHTS are given, caller patterns are
+    applied before wrapping so matches cut by a row end stay styled across rows."""
+    shown = _highlight_text(text, highlights) if style and highlights else text
+    raw = render(shown, width, style=style).lines if markdown else wrap(shown, width)
     rows: list[str] = []
     for ln in raw:
-        rows.extend(_carry(_chop(ln, width)) if cells(ln) > width else (ln,))
+        if cells(ln) > width:
+            rows.extend(_carry(_chop(ln, width)))
+        elif style and highlights:
+            rows.extend(_carry([ln]))
+        else:
+            rows.append(ln)
     return tuple(rows)
 
 
@@ -2641,16 +2784,22 @@ def _highlight(line: str, pattern: re.Pattern[str]) -> str:
 
 
 def view(text: str, title: str = "", *, markdown: bool = True,
+         highlight: Sequence[Highlight] = (),
          stdin: TextIO | None = None, stdout: TextIO | None = None) -> None:
     """TEXT shown full screen in Frame() (the screen before it back on exit),
     drawn with render() when MARKDOWN (the same Markdown drawing the walk and
-    edit()'s info= use), else literal with wrap(). Keys follow less: ↑/↓ or
-    j/k/Enter/y scroll a line, Space/f/PgDn and b/PgUp a page, d/Ctrl-D and
-    u/Ctrl-U half a page, g/</Home and G/>/End top and bottom, / and ? search
-    ignoring case (n/N next and previous match, empty Enter repeats, Esc
-    cancels), q or Q quits, Ctrl-C raises KeyboardInterrupt. Window resizes
-    re-render at the new width. When STDIN or STDOUT is no terminal, the
-    rendered lines are printed to STDOUT (styled when STDOUT is a terminal)."""
+    edit()'s info= use), else literal with wrap(). HIGHLIGHT, a sequence of
+    (pattern, style) pairs (regex string or compiled Pattern, and a style name
+    in SGR/TAGS or SGR numbers): colours every non-empty match on a terminal,
+    across wrapped rows too, earlier rules winning overlaps. Keys follow less:
+    ↑/↓ or j/k/Enter/y scroll a line, Space/f/PgDn and b/PgUp a page,
+    d/Ctrl-D and u/Ctrl-U half a page, g/</Home and G/>/End top and bottom,
+    / and ? search ignoring case (n/N next and previous match, empty Enter
+    repeats, Esc cancels), q or Q quits, Ctrl-C raises KeyboardInterrupt.
+    Window resizes re-render at the new width. When STDIN or STDOUT is no
+    terminal, the rendered lines are printed to STDOUT (styled when STDOUT is
+    a terminal)."""
+    rules = _compile_highlights(highlight)
     src = sys.stdin if stdin is None else stdin
     out = sys.stdout if stdout is None else stdout
     if not (src.isatty() and out.isatty()):
@@ -2662,20 +2811,22 @@ def view(text: str, title: str = "", *, markdown: bool = True,
                 width = cols - 1 if cols >= 10 else 80
             except (OSError, ValueError):
                 width = 80
-        lines = _screen_lines(text.strip("\n"), width, markdown=markdown, style=style)
+        lines = _screen_lines(text.strip("\n"), width, markdown=markdown, style=style, highlights=rules)
         if lines:
             out.write("\n".join(lines) + "\n")
             out.flush()
         return
-    _Viewer(text, title, markdown, src, out).run()
+    _Viewer(text, title, markdown, src, out, highlights=rules).run()
 
 
 class _Viewer:
     """view() on a terminal: full screen in Frame(), scrolling and
     case-insensitive search with less's keys."""
 
-    def __init__(self, text: str, title: str, markdown: bool, stdin: TextIO, stdout: TextIO) -> None:
+    def __init__(self, text: str, title: str, markdown: bool, stdin: TextIO, stdout: TextIO,
+                 highlights: Sequence[_CompiledHighlight] = ()) -> None:
         self.text, self.title, self.markdown, self.out = text.strip("\n"), title, markdown, stdout
+        self.highlights = tuple(highlights)
         self.fd = stdin.fileno()
         self.top = 0
         self.seq = ""
@@ -2768,7 +2919,8 @@ class _Viewer:
 
     def _lines(self, width: int) -> tuple[str, ...]:
         if self._cache[0] != width:
-            self._cache = (width, _screen_lines(self.text, width, markdown=self.markdown, style=True))
+            self._cache = (width, _screen_lines(self.text, width, markdown=self.markdown, style=True,
+                                                highlights=self.highlights))
         return self._cache[1]
 
     def _matches(self, width: int) -> tuple[int, ...]:
@@ -3016,7 +3168,7 @@ CATALOGUE: Final[Sequence[tuple[str, str, str]]] = (     # what a tool can call:
     ("drop_pending(fd)", "typed-ahead keys and late replies dropped before a question", ""),
     ("settle(fd)", "a late answer read before another program gets the terminal", ""),
     ("line(prompt, value)", "one line edited in place: Tab completes from choices, ⎋", ""),
-    ("secret(prompt)", "one hidden line: typed text never shown", ""),
+    ("secret(prompt)", "one hidden line: typed text never shown, Ctrl+W writes, ⎋ back", ""),
     ("widen(term, cols)", "the window made at least COLS wide", "widen 120"),
     ("Busy(text)", "a scanner beside slow work, then its result and time", "busy 3"),
     ("Frame()", "a full-screen view: alternate screen, clear(), left on exit", ""),
@@ -5486,7 +5638,8 @@ class Screen:
 
 
 def view_on_pty(t: T, text: str, feed: Sequence[bytes], rows: int = 24, columns: int = 80, title: str = "",
-                markdown: bool = True, outer_frame: bool = False) -> tuple[BaseException | None, str]:
+                markdown: bool = True, outer_frame: bool = False,
+                highlight: Sequence[Highlight] = ()) -> tuple[BaseException | None, str]:
     """view() on a fake terminal ROWS by COLUMNS, FEED typed into it a part
     at a time: the exception it raised (or None) and all it wrote."""
     fake, saved = raw_pty()
@@ -5499,9 +5652,9 @@ def view_on_pty(t: T, text: str, feed: Sequence[bytes], rows: int = 24, columns:
         try:
             if outer_frame:
                 with Frame(stdout):
-                    view(text, title, markdown=markdown, stdin=stdin, stdout=stdout)
+                    view(text, title, markdown=markdown, highlight=highlight, stdin=stdin, stdout=stdout)
             else:
-                view(text, title, markdown=markdown, stdin=stdin, stdout=stdout)
+                view(text, title, markdown=markdown, highlight=highlight, stdin=stdin, stdout=stdout)
             raised.append(None)
         except (Exception, KeyboardInterrupt) as e:     # noqa: BLE001 -- the test reads what it raised
             raised.append(e)
@@ -5638,9 +5791,63 @@ def t_view_pipe(t: T) -> None:
             miss.returncode == 1 and miss.stderr.startswith("ERROR 011 [1]:"), miss.stderr)
 
 
+def t_view_highlight(t: T) -> None:
+    # the real case: template variables -- declared $name in its style, undeclared $nmae in red
+    rules: Sequence[Highlight] = [(re.compile(r"\{\{\$name\}\}"), "green"), (r"\{\{\$[^}]+\}\}", "red")]
+    text = "Dear {{$name}}, {{$nmae}}"
+    for md in (True, False):
+        err, seen = view_on_pty(t, text, [b"q"], rows=10, columns=60, markdown=md, highlight=rules)
+        before_leave = seen.split(FRAME_OFF)[0]
+        t.check(f"view (markdown={md}): declared $name green, undeclared $nmae red",
+                err is None and "\x1b[32m{{$name}}\x1b[39m" in before_leave
+                and "\x1b[31m{{$nmae}}\x1b[39m" in before_leave, repr(before_leave))
+    # search highlight composes with caller syntax highlight without breaking SGR
+    err, seen = view_on_pty(t, text, [b"/nmae\r", b"q"], rows=10, columns=60, markdown=False, highlight=rules)
+    before_leave = seen.split(FRAME_OFF)[0]
+    t.check("view: / search highlights inside caller-coloured match cleanly",
+            err is None and "\x1b[31m{{$\x1b[7mnmae\x1b[27m}}\x1b[39m" in before_leave, repr(before_leave))
+    # ADVERSARIAL: a match cut by the row end stays coloured across the wrapped rows (columns=10 -> width=9)
+    long_rules: Sequence[Highlight] = [(r"\{\{\$long_name\}\}", "green"), (r"\{\{\$[^}]+\}\}", "red")]
+    long_text = "Dear {{$long_name}}, {{$long_nmae}}"
+    for md in (False, True):
+        err, seen = view_on_pty(t, long_text, [b"q"], rows=12, columns=10, markdown=md, highlight=long_rules)
+        before_leave = seen.split(FRAME_OFF)[0]
+        screen = Screen(12, 10).feed(before_leave).lines()[:-1]
+        t.check(f"view wrapped (markdown={md}): match cut by row end coloured on both rows and fits width 9",
+                err is None and "\x1b[32m{{$long_n\x1b[0m" in before_leave
+                and "\x1b[32mame}}\x1b[39m," in before_leave
+                and "\x1b[31m{{$long_n\x1b[0m" in before_leave
+                and "\x1b[31mmae}}\x1b[39m" in before_leave
+                and all(cells(r) <= 9 for r in screen), repr((before_leave, screen)))
+    # fenced block line cut by width closes open highlight colour
+    fenced = _screen_lines("```\nDear {{$name}}\n```", 10, markdown=True, style=True,
+                           highlights=_compile_highlights(rules))
+    t.check("view: cut fenced block line closes open highlight SGR",
+            len(fenced) == 1 and "\x1b[32m" in fenced[0] and fenced[0].endswith("\x1b[0m"), repr(fenced))
+    # ADVERSARIAL: patterns that match the empty string do not hang, crash, or emit empty wraps
+    empty_rules: Sequence[Highlight] = [(r"", "red"), (r"(?=\{\{)", "green"), (r"\b", "red"),
+                                        (r"\{\{\$[^}]+\}\}", "red"), (r"a*", "yellow")]
+    err, seen = view_on_pty(t, "xaa {{$nmae}}", [b"q"], rows=10, columns=40, markdown=False, highlight=empty_rules)
+    before_leave = seen.split(FRAME_OFF)[0]
+    t.check("view: empty-matching patterns ignored safely, non-empty matches still coloured",
+            err is None and "\x1b[33maa\x1b[39m" in before_leave and "\x1b[31m{{$nmae}}\x1b[39m" in before_leave
+            and "\x1b[31m\x1b[39m" not in before_leave and "\x1b[33m\x1b[39m" not in before_leave, repr(before_leave))
+    # Tag and raw SGR styles, piped output has no escapes, invalid rules refused
+    pipe_out = io.StringIO()
+    view(text, highlight=[(r"\{\{\$name\}\}", "dark-purple"), (r"\{\{\$[^}]+\}\}", "36")],
+         stdin=io.StringIO(), stdout=pipe_out)
+    t.check("view: piped output carries no escape codes", "\x1b" not in pipe_out.getvalue(), repr(pipe_out.getvalue()))
+    for bad in ([(r"[", "red")], [(r"x", "no-such-style")]):
+        try:
+            view("x", highlight=bad, stdin=io.StringIO(), stdout=io.StringIO())
+            t.check(f"view: invalid highlight {bad!r} refused", False)
+        except ValueError:
+            pass
+
+
 def edit_on_pty(t: T, feed: Sequence[bytes], rows: int = 24, columns: int = 80, text: str = "",
                 images: Sequence[str] = (), waits: Sequence[float] = (),
-                info: str = "") -> tuple[Edited | None | BaseException, str]:
+                info: str = "", highlight: Sequence[Highlight] = ()) -> tuple[Edited | None | BaseException, str]:
     """edit() on a fake terminal ROWS by COLUMNS, FEED typed into it a part
     at a time, each after its WAITS (80 ms where none is given): what it
     gave back -- or raised -- and all it wrote."""
@@ -5653,7 +5860,7 @@ def edit_on_pty(t: T, feed: Sequence[bytes], rows: int = 24, columns: int = 80, 
     def run() -> None:
         try:
             got.append(edit("an answer", os.path.join(t.tmp, "keep"), text, images, info=info,
-                            stdin=stdin, stdout=stdout))
+                            stdin=stdin, stdout=stdout, highlight=highlight))
         except (Exception, KeyboardInterrupt) as e:     # noqa: BLE001 -- the test reads what it raised
             got.append(e)
     worker = threading.Thread(target=run, daemon=True)
@@ -6018,6 +6225,53 @@ def t_edit_pipe(t: T) -> None:
             got == Edited("first\n[image 1]\nlast", (png,)) and out.getvalue() == "", repr(got))
 
 
+def t_edit_highlight(t: T) -> None:
+    # the real case: "Dear {{$name}}, {{$nmae}}" typed live -- $name in green, $nmae in red, re-coloured per key
+    rules: Sequence[Highlight] = [(r"\{\{\$name\}\}", "green"), (r"\{\{\$[^}]+\}\}", "red")]
+    got, seen = edit_on_pty(t, [b"Dear {{$name}}, {{$nmae", b"}}", b"\x13"], rows=10, columns=60, highlight=rules)
+    before_leave = seen.split(FRAME_OFF)[0]
+    t.check("edit: typed live -- $name green, $nmae red once closed, returned text has no escapes",
+            isinstance(got, Edited) and got == Edited("Dear {{$name}}, {{$nmae}}", ()) and "\x1b" not in got.text
+            and "\x1b[32m{{$name}}\x1b[39m" in before_leave and "\x1b[31m{{$nmae}}\x1b[39m" in before_leave,
+            repr((got, before_leave[-240:])))
+    # editing $nmae -> $name re-colours it green after the key (3 lefts lands between 'a' and 'e')
+    got, seen = edit_on_pty(t, [b"\x1b[D\x1b[D\x1b[D\x7f\x7fam", b"\x13"], rows=10, columns=60,
+                            text="Dear {{$nmae}}", highlight=rules)
+    frames = seen.split(FRAME_OFF)[0].split("\x1b[H")
+    t.check("edit: fixing $nmae to $name changes its colour from red to green immediately",
+            isinstance(got, Edited) and got == Edited("Dear {{$name}}", ()) and "\x1b" not in got.text
+            and any("\x1b[31m{{$nmae}}\x1b[39m" in f for f in frames)
+            and "\x1b[32m{{$name}}\x1b[39m" in frames[-1] and "\x1b[31m" not in frames[-1],
+            repr((got, frames[-1])))
+    # ADVERSARIAL: a match cut by the row end (columns=12 -> width=11: "Dear {{$nam" | "e}}, {{$nma" | "e}}")
+    got, seen = edit_on_pty(t, [b"\x13"], rows=10, columns=12, text="Dear {{$name}}, {{$nmae}}", highlight=rules)
+    before_leave = seen.split(FRAME_OFF)[0]
+    screen = Screen(10, 12).feed(before_leave).lines()
+    t.check("edit wrapped: matches cut by row end coloured on every piece, closed per row, plain text back",
+            isinstance(got, Edited) and got == Edited("Dear {{$name}}, {{$nmae}}", ()) and "\x1b" not in got.text
+            and "Dear \x1b[32m{{$nam\x1b[39m" in before_leave
+            and "\x1b[32me}}\x1b[39m, \x1b[31m{{$nma\x1b[39m" in before_leave
+            and "\x1b[31me}}\x1b[39m" in before_leave
+            and all(cells(r) <= 11 for r in screen), repr((before_leave, screen)))
+    # ADVERSARIAL: patterns matching the empty string do not hang or emit empty wraps
+    empty_rules: Sequence[Highlight] = [(r"", "red"), (r"(?=\{\{)", "green"), (r"\b", "red"),
+                                        (r"\{\{\$[^}]+\}\}", "red"), (r"a*", "yellow")]
+    got, seen = edit_on_pty(t, [b"xaa {{$nmae}}", b"\x13"], rows=10, columns=40, highlight=empty_rules)
+    before_leave = seen.split(FRAME_OFF)[0]
+    t.check("edit: empty-matching patterns ignored safely, returned text plain",
+            isinstance(got, Edited) and got == Edited("xaa {{$nmae}}", ()) and "\x1b" not in got.text
+            and "\x1b[33maa\x1b[39m" in before_leave and "\x1b[31m{{$nmae}}\x1b[39m" in before_leave
+            and "\x1b[31m\x1b[39m" not in before_leave and "\x1b[33m\x1b[39m" not in before_leave,
+            repr((got, before_leave)))
+    # invalid pattern/style refused even on non-tty input
+    for bad in ([(r"[", "red")], [(r"x", "no-such-style")]):
+        try:
+            edit("x", t.tmp, stdin=io.StringIO("x"), stdout=io.StringIO(), highlight=bad)
+            t.check(f"edit: invalid highlight {bad!r} refused", False)
+        except ValueError:
+            pass
+
+
 REPLAY_DIR: Final = "replay"            # beside my_term.py: the fixtures t_replay plays, one session each
 REPLAY_GAP: Final = 0.2                 # seconds: a longer pause of the person's is replayed this long
 
@@ -6265,17 +6519,20 @@ def t_line_common_start(t: T) -> None:
             "os.path." + "commonprefix(" not in source)
 
 
-def secret_on_pty(t: T, feed: Sequence[bytes]) -> tuple[str | BaseException, str]:
-    """secret('Password: ') on a fake terminal, FEED sent 60 ms apart: what
-    it returned (or raised) and everything written to the terminal."""
+def secret_on_pty(t: T, feed: Sequence[bytes], write: Write | None = None,
+                  ) -> tuple[str | Edited | BaseException | None, str]:
+    """secret('Password: ', write=WRITE) on a fake terminal, FEED sent 60 ms
+    apart (150 with WRITE: an editor starts): what it returned (or raised)
+    and everything written to the terminal."""
     fake, saved = raw_pty()
+    fcntl.ioctl(fake.slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
     before = termios.tcgetattr(fake.slave)
     stdin, stdout = fake.streams()
-    got: list[str | BaseException] = []
+    got: list[str | Edited | BaseException | None] = []
 
     def run() -> None:
         try:
-            got.append(secret("Password: ", stdin, stdout))
+            got.append(secret("Password: ", stdin, stdout, write=write))
         except (Exception, KeyboardInterrupt) as e:     # noqa: BLE001 -- the test reads what it raised
             got.append(e)
         stdout.write("END")
@@ -6283,7 +6540,7 @@ def secret_on_pty(t: T, feed: Sequence[bytes]) -> tuple[str | BaseException, str
     worker = threading.Thread(target=run, daemon=True)
     worker.start()
     for part in feed:
-        time.sleep(0.06)
+        time.sleep(0.06 if write is None else 0.15)
         os.write(fake.master, part)
     worker.join(5)
     stuck = worker.is_alive()
@@ -6337,6 +6594,45 @@ def t_secret(t: T) -> None:
         t.check("secret: non-printable prompt refused", False)
     except ValueError:
         pass
+
+
+def t_secret_write(t: T) -> None:
+    # a password question answered with words: w and b may be the password, so the keys are two no password holds
+    offer = Write("a note on the password", os.path.join(t.tmp, "keep"))
+    keys = "Password [Ctrl+W] write [⎋] back: "
+    got, seen = secret_on_pty(t, [b"halfway", b"\x17", b"why this one?", b"\x13"], offer)
+    t.check("secret write=: Ctrl+W gives the words written, nothing of the secret half typed in them or on the screen",
+            got == Edited("why this one?", ()) and keys in seen and "halfway" not in seen, repr((got, seen)))
+    got, seen = secret_on_pty(t, [b"w\r"], offer)
+    t.check("secret write=: asked again, the password w is w, never shown", got == "w" and seen.count(keys) == 1
+            and seen.replace(keys, "").strip() == "END", repr((got, seen)))
+    got, _ = secret_on_pty(t, [b"wb bw\r"], offer)
+    t.check("secret write=: w and b inside a secret are the secret's", got == "wb bw", repr(got))
+    got, seen = secret_on_pty(t, [b"halfway", b"\x1b"], offer)
+    t.check("secret write=: Esc goes back, None, no secret", got is None and "halfway" not in seen, repr((got, seen)))
+    got, seen = secret_on_pty(t, [b"halfway", b"\x17", b"gone", b"\x1b", b"ZQ", b"b\r"], offer)
+    t.check("secret write=: a note thrown away asks again, nothing typed before it in the answer",
+            got == "b" and seen.count(keys) == 2 and "halfway" not in seen, repr((got, seen)))
+    got, seen = secret_on_pty(t, [b"ab\x1b[D\x1b_Gi=0;OK\x1b\\c\r"], offer)
+    t.check("secret write=: an arrow or a terminal's answer is no Esc", got == "abc", repr((got, seen)))
+    got, seen = secret_on_pty(t, [b"ab\x17", b"\x1b", b"", b"", b"c\r"])      # c well after Esc: no Alt+c
+    t.check("secret without write=: Ctrl+W and Esc do nothing, no key named", got == "abc" and "[" not in seen,
+            repr((got, seen)))
+    rec = os.path.join(t.tmp, "rec")
+    os.environ[RECORD_ENV] = rec
+    try:
+        RECORD_STARTED.clear()
+        got, _ = secret_on_pty(t, [b"halfway", b"\x17", b"note", b"\x13"], offer)
+    finally:
+        os.environ.pop(RECORD_ENV, None)
+        RECORD_STARTED.clear()
+    recorded_bytes = b"".join(data for _, data in recording(open(rec, encoding="ascii").read()))
+    t.check("secret write=: MY_TERM_RECORD never gets the secret half typed",
+            got == Edited("note", ()) and recorded_bytes == b"note\x13", repr((got, recorded_bytes)))
+    out = io.StringIO()
+    piped = [secret("pw: ", io.StringIO(line), out, write=offer) for line in ("w\n", "\x17\n", "\x1b\n")]
+    t.check("secret write=: a pipe's line is the secret, whatever it holds, no key named",
+            piped == ["w", "\x17", "\x1b"] and out.getvalue() == "pw: \n" * 3, repr((piped, out.getvalue())))
 
 
 def proc_on_pty(argv: Sequence[str], feed: Sequence[tuple[float, bytes]],
@@ -6663,6 +6959,7 @@ TESTS: Final[Sequence[tuple[str, Callable[[T], None]]]] = (
     ("view: case-insensitive / and ? search, n/N, wrapping, highlight", t_view_search),
     ("view: Markdown at 100 and 160 columns -- walk look, bullets, thin-line table", t_view_markdown),
     ("view: pipe and cli view <FILE>", t_view_pipe),
+    ("view: caller highlight patterns, overlaps, empty matches and wrapped rows", t_view_highlight),
     ("edit: lines, arrows, Backspace and Delete across them", t_edit_lines),
     ("OSC 7: a folder as the terminal is told it", t_osc7),
     ("edit: the terminal told its folder (OSC 7)", t_edit_osc7),
@@ -6676,6 +6973,7 @@ TESTS: Final[Sequence[tuple[str, Callable[[T], None]]]] = (
     ("edit: full-screen info= rendered as Markdown, scrolled on its own, 200 lines leave 5 to write", t_edit_info),
     ("edit: in an external editor", t_edit_external),
     ("edit: input that is no terminal", t_edit_pipe),
+    ("edit: caller highlight patterns re-coloured per key, empty matches and wrapped rows", t_edit_highlight),
     ("record: input recorded, a fixture without the image", t_record),
     ("replay: each recorded session in replay/ gives what it gave", t_replay),
     ("shipped alone: tests of the files beside my_term.py say they could not see them", t_shipped_alone),
@@ -6686,6 +6984,7 @@ TESTS: Final[Sequence[tuple[str, Callable[[T], None]]]] = (
     ("line: _spans with an indent", t_line_spans),
     ("line: common_start", t_line_common_start),
     ("secret: hidden line on a terminal, never shown or recorded, pipe", t_secret),
+    ("secret: write= offers Ctrl+W for words and Esc back, apart from the secret", t_secret_write),
     ("shell: my-term.sh key, line, secret, w and b, fallback and no terminal", t_shell_prompts),
     ("the suite: every test function is in the run list", t_guard),   # 'the suite:' -- run in every gated run
     ("the suite: every read of a test has a deadline", t_guard_reads),

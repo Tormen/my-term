@@ -24,7 +24,7 @@ my_term: what a tool can call (demo: python3 my_term.py <demo>)
   drop_pending(fd)            typed-ahead keys and late replies dropped before a question
   settle(fd)                  a late answer read before another program gets the terminal
   line(prompt, value)         one line edited in place: Tab completes from choices, ⎋
-  secret(prompt)              one hidden line: typed text never shown
+  secret(prompt)              one hidden line: typed text never shown, Ctrl+W writes, ⎋ back
   widen(term, cols)           the window made at least COLS wide                                widen 120
   Busy(text)                  a scanner beside slow work, then its result and time              busy 3
   Frame()                     a full-screen view: alternate screen, clear(), left on exit
@@ -73,6 +73,12 @@ if how == "enter":               # "esc": backed out; "eof": Ctrl-D, the value g
     rename(path, name)
 
 password = my_term.secret("Password: ")   # typed text is never shown or recorded
+
+got = my_term.secret("Password: ", write=my_term.Write("a note on the password", keep_dir))
+if isinstance(got, my_term.Edited):       # Password [Ctrl+W] write [⎋] back: ; Ctrl+W: words, no password
+    send(got.text, got.images)            # ask again or not: yours to decide
+elif got is not None:                     # None: Esc, back
+    login(got)
 
 if not my_term.widen(term, 100):
     sys.exit("needs a window 100 columns wide")   # the caller's own words
@@ -188,11 +194,15 @@ if got is not None:              # None: thrown away (ZQ or :q!, or the editor e
   there: the caller's own drawing meanwhile. What was typed ahead is the line's first keys (TCSANOW, never
   TCSAFLUSH); the terminal mode is restored on every return. Input that is no terminal: its next line is the
   answer, an empty one VALUE, one starting with ESC `esc`, the input's end `eof`.
-- **`secret(prompt, stdin=None, stdout=None)` -> `str`**: PROMPT, a hidden line read without echo. On a terminal,
-  typed characters are never shown and never written to `MY_TERM_RECORD`; Backspace deletes the last character,
-  Ctrl-U clears the line, Enter finishes, Ctrl-C raises `KeyboardInterrupt`, Ctrl-D or closed input raises
-  `EOFError`, and the terminal mode is restored on every return. Input that is no terminal reads one line from
-  `stdin` without writing it back, raising `EOFError` at the end of the input.
+- **`secret(prompt, stdin=None, stdout=None, *, write=None)` -> `str`** (with `write`: `str | Edited | None`):
+  PROMPT, a hidden line read without echo. On a terminal, typed characters are never shown and never written to
+  `MY_TERM_RECORD`; Backspace deletes the last character, Ctrl-U clears the line, Enter finishes, Ctrl-C raises
+  `KeyboardInterrupt`, Ctrl-D or closed input raises `EOFError`, and the terminal mode is restored on every return.
+  Input that is no terminal reads one line from `stdin` without writing it back, raising `EOFError` at the end of the
+  input. With `write=Write(...)` the prompt ends in `[Ctrl+W] write [⎋] back: ` and the result is one of three: a
+  `str`, the secret; an `Edited`, the words written in `edit()` after Ctrl+W; `None`, Esc. `w` and `b` are characters
+  of the secret like any. What was typed of it before Ctrl+W or Esc is dropped; a note thrown away or empty asks
+  again. Input that is no terminal has neither key: its line is the secret.
 - **`widen(term, cols)` -> `bool`**: the window made at least `cols` columns wide when it is narrower, and left so;
   `True` when it now is. It asks with xterm's window operation `CSI 8 ; ; <cols> t` (rows kept), inside tmux
   through passthrough, the window widened by what the pane lacks, and watches the size for up to 1 s. A terminal
@@ -261,19 +271,23 @@ if got is not None:              # None: thrown away (ZQ or :q!, or the editor e
   line that fits stays exactly as written, its spaces among it; a longer one is wrapped at words, its indent kept
   on every row, and a word wider than the room is split, so no row is wider. Painted text is carried across a
   row's end as in `render()`.
-- **`view(text, title="", *, markdown=True)` -> `None`**: full-screen viewer in `Frame()` (the screen before it
-  is back when it ends, and a `Frame` nested inside another shares the outer alternate screen), drawing Markdown
-  with `render()` at the window's width (or literal text with `wrap()` when `markdown=False`). Every `my-*` tool
-  views text through `view()` and edits text through `edit()`, both drawing Markdown with `render()` for one
-  consistent look and feel. Its keys follow `less`: `↑`/`↓`, `j`/`k`, `Enter`, `y` scroll a line; `Space`, `f`,
-  `PgDn`, `b`, `PgUp` scroll a page; `d`/`Ctrl+D`, `u`/`Ctrl+U` scroll half a page; `g`/`<`/`Home` and
-  `G`/`>`/`End` jump to top and bottom; `/` and `?` search ignoring case (`n`/`N` next and previous match, empty
-  Enter repeats, `Esc` cancels or clears highlights); `q` or `Q` quits; `Ctrl+C` raises `KeyboardInterrupt`.
-  Window resizes re-render at the new width. When stdin or stdout is no terminal, the rendered lines are printed
-  to stdout.
-- **`edit(what, keep_dir, text="", images=(), info="", editor="")` -> `Edited | None`**: free text written at the
-  terminal, images pasted into it. `Edited.text` holds each image as `[image N]`, `Edited.images` the files, the
-  Nth for `[image N]`; `None`: thrown away. `text` and `images` are there to edit at the start.
+- **`view(text, title="", *, markdown=True, highlight=())` -> `None`**: full-screen viewer in `Frame()` (the screen
+  before it is back when it ends, and a `Frame` nested inside another shares the outer alternate screen), drawing
+  Markdown with `render()` at the window's width (or literal text with `wrap()` when `markdown=False`). Every
+  `my-*` tool views text through `view()` and edits text through `edit()`, both drawing Markdown with `render()`
+  for one consistent look and feel. `highlight`, a sequence of `(pattern, style)` pairs (a regex string or compiled
+  `re.Pattern`, and a style name in `SGR` / `TAGS` or SGR numbers), colours every non-empty match on a terminal,
+  across wrapped rows too, with earlier rules winning overlaps. Its keys follow `less`: `↑`/`↓`, `j`/`k`, `Enter`,
+  `y` scroll a line; `Space`, `f`, `PgDn`, `b`, `PgUp` scroll a page; `d`/`Ctrl+D`, `u`/`Ctrl+U` scroll half a page;
+  `g`/`<`/`Home` and `G`/`>`/`End` jump to top and bottom; `/` and `?` search ignoring case (`n`/`N` next and
+  previous match, empty Enter repeats, `Esc` cancels or clears highlights); `q` or `Q` quits; `Ctrl+C` raises
+  `KeyboardInterrupt`. Window resizes re-render at the new width. When stdin or stdout is no terminal, the rendered
+  lines are printed to stdout.
+- **`edit(what, keep_dir, text="", images=(), info="", editor="", *, highlight=())` -> `Edited | None`**: free text
+  written at the terminal, images pasted into it. `Edited.text` holds each image as `[image N]`, `Edited.images`
+  the files, the Nth for `[image N]`; `None`: thrown away. `text` and `images` are there to edit at the start.
+  `highlight`, the same `(pattern, style)` sequence as `view()`, colours every non-empty match live after each key,
+  across wrapped rows too, and is never part of the text returned.
   - My own editor (`editor=""`): full screen in `Frame()` (the screen before it is back when it ends). `info`
     (when given) stands on top, drawn by `render()` at the window's width and scrolled on its own (`Ctrl+U`/`D`
     half-page, `Ctrl+B`/`F` or `Shift`/`Alt`/`Ctrl`+`PgUp`/`PgDn` page, `Shift`/`Alt`/`Ctrl`+`↑`/`↓` line) when
